@@ -78,10 +78,10 @@ mod tests {
     #[test]
     fn only_live_queues_on_the_selected_port_wake_the_service() {
         let mut sockets = Sockets::default();
-        sockets.scan("header\n 0: 00:25E0 00:0000 0A 0:0\n 1: 00:25E0 00:ABCD 06 0:1\n 2: 00:1234 00:ABCD 01 0:10", 9696).unwrap();
+        sockets.scan("header\n 0: 00:1F91 00:0000 0A 0:0\n 1: 00:1F91 00:ABCD 06 0:1\n 2: 00:1234 00:ABCD 01 0:10", 8081).unwrap();
         assert!(sockets.listening && !sockets.pending);
         sockets
-            .scan("header\n 0: 00:25E0 00:ABCD 08 0:20", 9696)
+            .scan("header\n 0: 00:1F91 00:ABCD 08 0:20", 8081)
             .unwrap();
         assert!(sockets.pending);
     }

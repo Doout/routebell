@@ -27,12 +27,12 @@ arrives on its existing Docker address. Add a label to the target service:
 
 ```yaml
 services:
-  prowlarr:
+  catalog:
     labels:
-      io.routebell.direct.port: "9696"
+      io.routebell.direct.port: "8081"
 ```
 
-Callers keep using `http://prowlarr:9696`. On the Routebell container, mount
+Callers keep using `http://catalog:8081`. On the Routebell container, mount
 the Docker socket and `/proc:/host/proc:ro`, and set
 `ROUTEBELL_HOST_PROC=/host/proc`. A native installation can use `/proc`.
 Set `ROUTEBELL_DIRECT_PROJECT` to limit enrollment to one Compose project.
