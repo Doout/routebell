@@ -34,7 +34,7 @@ services:
 ```sh
 export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 docker compose up -d
-curl http://127.0.0.1:8080/
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/
 ```
 
 ## Docker run
