@@ -25,7 +25,7 @@ def number(params, key, default, maximum):
 
 
 def options(view, query):
-    params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=3)
+    params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=3) if query else {}
     allowed = {"seconds", "service"}
     if view != "summary":
         allowed.add("limit")
@@ -110,7 +110,7 @@ def report(view, seconds, service, limit, lines):
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, data):
-        payload = json.dumps(data, separators=(",", ":")).encode()
+        payload = json.dumps(data, separators=(",", ":")).encode() + b"\n"
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("X-Content-Type-Options", "nosniff")

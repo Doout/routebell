@@ -38,6 +38,18 @@ class MetricsApi(unittest.TestCase):
             conn.close()
 
     @patch.object(api, "journal", samples)
+    def test_requests_without_parameters_use_defaults(self):
+        for view in ("summary", "calls", "traffic"):
+            with self.subTest(view=view):
+                status, body = self.get("/v1/metrics/" + view)
+                self.assertEqual(status, 200)
+                self.assertTrue(body.endswith(b"\n"))
+                result = json.loads(body)
+                self.assertEqual(result["seconds"], 900)
+                self.assertTrue(result[view])
+        self.assertEqual(self.get("/v1/metrics/summary?seconds")[0], 400)
+
+    @patch.object(api, "journal", samples)
     def test_views_and_bounds(self):
         base = "/v1/metrics/"
         status, body = self.get(base + "summary?service=catalog")
