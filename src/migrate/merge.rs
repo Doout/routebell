@@ -35,7 +35,7 @@ pub(super) fn run(paths: &[String]) -> Result<()> {
 }
 
 #[derive(Default)]
-struct Merge {
+pub(super) struct Merge {
     tls: Option<Value>,
     http: bool,
     https: bool,
@@ -70,7 +70,7 @@ impl Match {
 }
 
 impl Merge {
-    fn append(&mut self, file: &Path, data: &mut Value) -> Result<()> {
+    pub(super) fn append(&mut self, file: &Path, data: &mut Value) -> Result<()> {
         let config: Config = serde_json::from_value(data.clone())?;
         config.validate()?;
         ensure!(
@@ -205,7 +205,7 @@ impl Merge {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value> {
+    pub(super) fn finish(self) -> Result<Value> {
         // A supplied TLS configuration can be shared even when a specific candidate
         // contributes only plaintext routes.
         let https = self.https || self.tls.is_some();
@@ -262,7 +262,7 @@ fn require_agreement<T: PartialEq>(seen: &mut Option<T>, actual: T, field: &str)
     Ok(())
 }
 
-fn normalize_tls(base: &Path, tls: &mut Value) -> Result<()> {
+pub(super) fn normalize_tls(base: &Path, tls: &mut Value) -> Result<()> {
     for field in ["cert", "key", "imported"] {
         if let Some(path) = tls.get_mut(field).filter(|path| !path.is_null()) {
             relative_to(base, path)?;
@@ -278,7 +278,11 @@ fn normalize_tls(base: &Path, tls: &mut Value) -> Result<()> {
 }
 
 fn relative_to(base: &Path, value: &mut Value) -> Result<()> {
-    let absolute = base.join(value.as_str().context("expected a certificate path")?);
+    let path = value
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains(char::from(0)))
+        .context("expected a nonempty certificate path")?;
+    let absolute = base.join(path);
     *value = json!(absolute);
     Ok(())
 }

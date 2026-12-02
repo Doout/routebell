@@ -67,7 +67,7 @@ labels:
   io.routebell.lifecycle.ready-path: "/"
 ```
 
-The [Compose configuration generator](scripts/docker_candidate.py) reads these labels when you pass the stack's file with `--lifecycle-compose`. It reuses your Traefik routing labels. Regenerate the proxy configuration and restart Routebell after changing lifecycle labels. Choose direct or lifecycle labels for each service.
+`routebell migrate docker` reads a Docker container snapshot and reuses your Traefik routing labels. Pass `--lifecycle-compose compose.yaml` for each stack with lifecycle labels. Run `routebell migrate docker --help` for the required TLS and provider options. Regenerate the proxy configuration and restart Routebell after changing lifecycle labels. Choose direct or lifecycle labels for each service.
 
 | Lifecycle label suffix | What it controls |
 | --- | --- |

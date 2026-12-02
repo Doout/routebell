@@ -13,6 +13,7 @@ done
 docker exec "$engine" docker info >/dev/null
 docker exec "$engine" apk add --no-cache python3 iproute2 dnsmasq openssl
 docker cp "$(dirname "$0")" "$engine:/opt/routebell-network"
-docker save "$image" | docker exec -i "$engine" docker load
+docker pull python:3.13-slim-bookworm >/dev/null
+docker save "$image" python:3.13-slim-bookworm | docker exec -i "$engine" docker load
 docker exec "$engine" docker tag "$image" routebell:managed-e2e
 docker exec "$engine" python3 /opt/routebell-network/e2e.py

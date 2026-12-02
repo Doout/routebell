@@ -20,10 +20,16 @@ from pathlib import Path
 records = json.loads(Path(os.environ["DOCKER_CANDIDATE_FIXTURE"]).read_text())
 command, *args = sys.argv[1:]
 if command == "ps":
-    assert args[:3] == ["--no-trunc", "--format", "{{.ID}}"] and args[3:] in ([], ["--all"])
+    assert args[:3] == ["--no-trunc", "--format", "{{.ID}}"]
+    filtered = args[5].removeprefix("label=com.docker.compose.project=") if "--filter" in args else None
     for record in records:
+        if filtered and record["labels"].get("com.docker.compose.project") != filtered:
+            continue
         if "--all" in args or record["running"]:
             print(record["id"])
+elif command == "compose":
+    assert args[:1] == ["-f"] and args[2:] == ["config", "--format", "json"]
+    print(Path(args[1]).read_text())
 elif command == "inspect":
     assert args[:3] == ["--type", "container", "--format"]
     template = args[3]
@@ -108,7 +114,7 @@ def check(binary):
         def export(source, tls=acme, options=(), error=None):
             write_json(raw_path, source)
             write_json(tls_path, tls)
-            cmd = [str(ROOT / "scripts/docker_candidate.py"), "--routebell", str(binary),
+            cmd = [str(binary), "migrate", "docker",
                    "--docker", str(docker), "--exposed-by-default=false", "--provider-network", "web",
                    "--resolver", "cloudflare", "--tls", str(tls_path), "--accept-tls-domains", *options]
             completed = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30,
@@ -176,6 +182,29 @@ def check(binary):
         absent_network = copy.deepcopy(topology)
         absent_network[0]["networks"].remove("web")
         export(absent_network, error="Routebell rejected routing labels in Compose project project-0")
+
+        # Reuse the routed member even in a single project. Include an unexposed,
+        # stopped dependency when the regular inventory selects running containers.
+        lifecycle = folder / "compose.json"
+        base = "io.routebell.lifecycle."
+        database = {"id": f"{201:064x}", "labels": {"com.docker.compose.project": "project-0",
+                    "com.docker.compose.service": "db"}, "networks": ["private"], "running": False}
+        services = {"backend-0": {"labels": {base+"group": "app", base+"idle-action": "stop",
+                    base+"observe-only": "true", base+"ready-path": "/ready"}, "depends_on": {"db": {}}},
+                    "db": {"labels": {base+"group": "app", base+"port": "5432",
+                                     base+"member-idle-action": "pause"}}}
+        write_json(lifecycle, {"name":"project-0", "services":services})
+        flags = ("--running-only", "--lifecycle-compose", str(lifecycle))
+        generated = export([topology[0], database], options=flags)
+        group, = generated["groups"]
+        assert generated["tracking"] and generated["routes"][0]["group"] == "app"
+        assert group["observe_only"] and group["idle_action"] == "stop"
+        api, db = group["members"]
+        assert api["service"] == "backend-0" and api["depends_on"] == [db["service"]]
+        assert (db["idle_action"], db["port"], db["network"]) == ("pause", 5432, "private")
+        services["db"]["labels"][base+"observe-only"] = "false"
+        write_json(lifecycle, {"name":"project-0", "services":services})
+        export([topology[0], database], options=flags, error="conflicting observe-only")
 
         manual = {"cert": "cert.pem", "key": "key.pem"}
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",

@@ -48,8 +48,9 @@ jobs:
           }
           JSON
           docker run --rm --entrypoint docker "$IMAGE" compose version
-          docker run --rm --entrypoint python3 "$IMAGE" /usr/local/lib/routebell/docker_candidate.py --help
-          docker run --rm --entrypoint python3 "$IMAGE" /usr/local/lib/routebell/metrics_api.py --help
+          docker run --rm "$IMAGE" migrate docker --help
+          docker run --rm "$IMAGE" metrics-api --help
+          docker run --rm --entrypoint sh "$IMAGE" -ec '! command -v python3 && ! command -v python'
           docker run --detach --name routebell-smoke --mount "type=bind,src=$smoke_cfg,dst=/etc/routebell/config.json,readonly" "$IMAGE"
           trap 'docker logs routebell-smoke; docker rm -f routebell-smoke' EXIT
           for attempt in {1..30}; do
@@ -65,6 +66,10 @@ jobs:
           docker cp "$container:/usr/local/bin/routebell" "$RUNNER_TEMP/routebell"
           docker rm "$container"
           bash tests/metrics-api.sh "$RUNNER_TEMP/routebell"
+      - name: Test Docker migration
+        run: |
+          python3 fixture/docker_candidate_acceptance.py --binary "$RUNNER_TEMP/routebell"
+          sh fixture/docker-migration.sh "$IMAGE"
       - name: Direct wake and metrics end-to-end test
         run: python3 fixture/direct_wake.py "$IMAGE"
       - name: Managed network end-to-end test

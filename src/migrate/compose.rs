@@ -16,8 +16,8 @@ use super::{
 mod labels;
 use labels::{ServiceLabels, read_labels};
 
-#[derive(Deserialize)]
-struct Compose {
+#[derive(Default, Deserialize)]
+pub(super) struct Compose {
     name: String,
     services: BTreeMap<String, ComposeService>,
     #[serde(default)]
@@ -319,6 +319,51 @@ impl Migration {
         }
         config
     }
+}
+
+impl Compose {
+    pub(super) fn snapshot(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn add_container(&mut self, service: &str, labels: &Labels, networks: &[String]) {
+        let mut spec = ComposeService {
+            labels: labels.clone(),
+            scale: Some(1),
+            ..Default::default()
+        };
+        for name in networks {
+            self.networks
+                .entry(name.clone())
+                .or_insert_with(|| ComposeNetwork { name: name.clone() });
+            spec.networks.insert(name.clone(), Value::Null);
+        }
+        self.services.insert(service.to_owned(), spec);
+    }
+}
+
+pub(super) fn docker_candidate(
+    compose: &Compose,
+    options: MigrationOptions<'_>,
+    tls: &Value,
+    domains: &mut BTreeSet<String>,
+) -> Result<Value> {
+    let project = &compose.name;
+    let migration = Migration::inspect(compose, options);
+    ensure!(
+        migration.report.errors.is_empty(),
+        "Routebell rejected routing labels in Compose project {project}"
+    );
+    domains.extend(
+        migration
+            .routes
+            .iter()
+            .flat_map(|route| route.domains.iter().cloned()),
+    );
+    Ok(migration.config(project, migration.has_tls().then(|| tls.clone())))
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {

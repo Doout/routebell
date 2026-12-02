@@ -169,7 +169,7 @@ fn docker_socket() -> PathBuf {
 fn yes() -> bool {
     true
 }
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.as_bytes()[0].is_ascii_alphanumeric()

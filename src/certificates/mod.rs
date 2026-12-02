@@ -4,6 +4,7 @@ mod dns;
 mod files;
 mod identity;
 mod import;
+pub(crate) use identity::inspect_chain;
 mod order;
 mod storage;
 

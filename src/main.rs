@@ -24,7 +24,7 @@ async fn cli() -> Result<()> {
         }
     }
     if args.first().is_some_and(|v| v == "migrate") {
-        return migrate::run(&args[1..]);
+        return migrate::run(&args[1..]).await;
     }
     if let [command, operation, config, source, options @ ..] = args.as_slice()
         && command == "cert"
@@ -69,7 +69,7 @@ async fn cli() -> Result<()> {
     ensure!(
         matches!(args.as_slice(), [op,_] if op=="serve" || op=="status" || op=="check")
             || matches!(args.as_slice(),[op,_,_] if op=="resume" || op=="maintenance"),
-        "usage: routebell check|serve|status CONFIG, maintenance|resume CONFIG GROUP, migrate check|export ..., cert import-traefik CONFIG SOURCE [--dry-run], metrics-api [--port PORT], or savings|explain|observe [GROUP] [--seconds N]"
+        "usage: routebell check|serve|status CONFIG, maintenance|resume CONFIG GROUP, migrate check|export|docker ..., cert import-traefik CONFIG SOURCE [--dry-run], metrics-api [--port PORT], or savings|explain|observe [GROUP] [--seconds N]"
     );
     let config = Config::read(Path::new(&args[1]))?;
     if args[0] == "check" {
