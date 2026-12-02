@@ -124,7 +124,7 @@ impl Docker {
         Ok(())
     }
 
-    async fn transition(&self, id: &str, action: &str, timeout_secs: u64) -> Result<()> {
+    pub(super) async fn transition(&self, id: &str, action: &str, timeout_secs: u64) -> Result<()> {
         let response = self
             .request(Method::POST, &format!("/containers/{id}/{action}"))
             .timeout(Duration::from_secs(timeout_secs))

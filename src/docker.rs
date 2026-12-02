@@ -1,9 +1,11 @@
 mod backend;
+mod direct;
 mod events;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -36,6 +38,14 @@ struct Container {
     labels: HashMap<String, String>,
     state: String,
     network_settings: NetworkSettings,
+    #[serde(default)]
+    host_config: HostConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostConfig {
+    network_mode: String,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +92,8 @@ struct Discovery {
 
 pub struct Docker {
     engine: Option<Client>,
+    pub(crate) direct_proc: Option<PathBuf>,
+    direct_project: Option<String>,
     probes: Client,
     projects: BTreeSet<String>,
     pub destinations: BTreeMap<String, Arc<Destination>>,
@@ -151,7 +163,16 @@ impl Docker {
                 );
             }
         }
-        let engine = (!projects.is_empty())
+        let direct_proc = std::env::var_os("ROUTEBELL_HOST_PROC")
+            .filter(|_| config.tracking)
+            .map(PathBuf::from);
+        if let Some(root) = &direct_proc {
+            ensure!(
+                root.is_absolute() && root.join("self/net/tcp").is_file(),
+                "ROUTEBELL_HOST_PROC must point to the Docker host's procfs"
+            );
+        }
+        let engine = (!projects.is_empty() || direct_proc.is_some())
             .then(|| {
                 Client::builder()
                     .no_proxy()
@@ -163,6 +184,8 @@ impl Docker {
             .transpose()?;
         Ok(Self {
             engine,
+            direct_proc,
+            direct_project: std::env::var("ROUTEBELL_DIRECT_PROJECT").ok(),
             probes: Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_millis(350))
@@ -256,7 +279,13 @@ impl Docker {
                         .networks
                         .get(&discovery.network)
                         .and_then(|net| net.ip.parse::<IpAddr>().or_else(|_| net.ipv6.parse()).ok())
-                        .filter(|_| running)
+                        .filter(|_| {
+                            running
+                                || (paused
+                                    && self
+                                        .direct_policy(row)
+                                        .is_some_and(|p| p.port == discovery.port))
+                        })
                         .map(|ip| SocketAddr::new(ip, discovery.port));
                     let resumed = running
                         && old.as_ref().is_some_and(|previous| {
@@ -367,6 +396,45 @@ mod tests {
         ));
         assert_eq!(docker.calls.load(Relaxed), 0);
         assert!(docker.engine.is_none());
+    }
+
+    #[test]
+    fn direct_pause_keeps_only_the_enrolled_proxy_port_reachable() {
+        let cfg = config(
+            json!([{"service":"web","project":"a","network":"blue","port":8000,"ready_path":"/"}]),
+        );
+        let mut docker = Docker::new(&cfg).unwrap();
+        docker.direct_proc = Some("/proc".into());
+        docker.direct_project = Some("a".into());
+        let mut row = container("a", false);
+        row.host_config.network_mode = "blue".into();
+        row.state = "paused".into();
+        for (port, reachable) in [("0", false), ("8001", false), ("8000", true)] {
+            row.labels
+                .insert("io.routebell.direct.port".into(), port.into());
+            docker
+                .publish_project("a", std::slice::from_ref(&row))
+                .unwrap();
+            assert_eq!(
+                docker.destinations["web"]
+                    .instance
+                    .load()
+                    .as_ref()
+                    .unwrap()
+                    .origin
+                    .is_some(),
+                reachable
+            );
+        }
+        row.labels
+            .insert("io.routebell.lifecycle.group".into(), "g".into());
+        assert!(docker.direct_policy(&row).is_none());
+        row.labels.remove("io.routebell.lifecycle.group");
+        row.host_config.network_mode = "host".into();
+        assert!(docker.direct_policy(&row).is_none());
+        row.host_config.network_mode = "blue".into();
+        docker.direct_project = Some("elsewhere".into());
+        assert!(docker.direct_policy(&row).is_none());
     }
 
     #[test]
