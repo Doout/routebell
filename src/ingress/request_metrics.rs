@@ -1,7 +1,6 @@
-use super::AccessLog;
+use super::{AccessLog, Record};
 use axum::body::{Body, Bytes};
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use serde_json::json;
 use std::{
     pin::Pin,
     sync::{
@@ -12,13 +11,21 @@ use std::{
 };
 use tokio::time::{Duration, Instant};
 
-#[derive(Default)]
 pub struct Traffic {
+    pub service: Arc<str>,
     input: AtomicU64,
     output: AtomicU64,
 }
 
 impl Traffic {
+    pub fn new(service: &str) -> Self {
+        Self {
+            service: service.into(),
+            input: 0.into(),
+            output: 0.into(),
+        }
+    }
+
     pub fn take(&self) -> (u64, u64) {
         (self.input.swap(0, Relaxed), self.output.swap(0, Relaxed))
     }
@@ -27,10 +34,17 @@ impl Traffic {
 // Preserve endpoint families without recording tokens, filenames or user-supplied IDs.
 fn endpoint(path: &str) -> String {
     let mut parts = path.split('/').filter(|s| !s.is_empty());
-    let mut out = String::new();
+    let mut out = String::with_capacity(path.len().min(128));
+    let mut lower = [0; 16];
     for part in parts.by_ref().take(8) {
         out.push('/');
-        match part.to_ascii_lowercase().as_str() {
+        let Some(buf) = lower.get_mut(..part.len()) else {
+            out.push('*');
+            continue;
+        };
+        buf.copy_from_slice(part.as_bytes());
+        buf.make_ascii_lowercase();
+        match std::str::from_utf8(buf).unwrap_or("") {
             "api" | "v1" | "v2" | "v3" | "health" | "healthz" | "ping" | "status" | "system"
             | "info" | "public" | "sessions" | "items" | "images" | "users" | "library"
             | "libraries" | "videos" | "audio" | "stream" | "download" | "search" | "request"
@@ -55,7 +69,6 @@ pub struct RequestMetrics {
     log: Arc<AccessLog>,
     method: axum::http::Method,
     path: String,
-    pub service: String,
     pub state: &'static str,
     pub wake_role: &'static str,
     pub admission: Option<Duration>,
@@ -63,9 +76,9 @@ pub struct RequestMetrics {
     started: Instant,
     headers: Option<Duration>,
     status: Option<u16>,
-    input: Arc<AtomicU64>,
-    output: Arc<AtomicU64>,
-    traffic: Arc<Traffic>,
+    input: Option<Arc<AtomicU64>>,
+    output: u64,
+    traffic: Option<Arc<Traffic>>,
     complete: bool,
 }
 
@@ -76,7 +89,6 @@ impl RequestMetrics {
             started: Instant::now(),
             method,
             path: endpoint(path),
-            service: String::new(),
             state: "unrouted",
             wake_role: "none",
             admission: None,
@@ -84,22 +96,22 @@ impl RequestMetrics {
             headers: None,
             status: None,
             complete: false,
-            input: Arc::default(),
-            output: Arc::default(),
-            traffic: Arc::default(),
+            input: None,
+            output: 0,
+            traffic: None,
         }
     }
 
     pub fn input(&mut self, body: Body, traffic: Arc<Traffic>) -> Body {
-        self.traffic = traffic;
+        self.traffic = Some(traffic.clone());
         if body.is_end_stream() {
             return body;
         }
+        let bytes = Arc::<AtomicU64>::default();
+        self.input = Some(bytes.clone());
         Body::new(MeteredBody {
             body,
-            bytes: self.input.clone(),
-            traffic: self.traffic.clone(),
-            response: None,
+            direction: Direction::Upload { bytes, traffic },
         })
     }
 
@@ -113,9 +125,7 @@ impl RequestMetrics {
         response.map(|body| {
             Body::new(MeteredBody {
                 body,
-                bytes: self.output.clone(),
-                traffic: self.traffic.clone(),
-                response: Some(self),
+                direction: Direction::Download(self),
             })
         })
     }
@@ -123,23 +133,39 @@ impl RequestMetrics {
 
 impl Drop for RequestMetrics {
     fn drop(&mut self) {
-        self.log.emit(json!({
-            "event":"http_request", "method":self.method.as_str(), "endpoint":self.path,
-            "service":self.service, "state":self.state, "wake_role":self.wake_role, "status":self.status,
-            "headers_us":self.headers.map(|t|t.as_micros()), "elapsed_us":self.started.elapsed().as_micros(),
-            "admission_us":self.admission.map(|t|t.as_micros()),
-            "upstream_headers_us":self.upstream_headers.map(|t|t.as_micros()),
-            "input_bytes":self.input.load(Relaxed), "output_bytes":self.output.load(Relaxed),
-            "complete":self.complete
-        }));
+        self.log.emit(Record::Request {
+            event: "http_request",
+            method: self.method.clone(),
+            endpoint: std::mem::take(&mut self.path),
+            service: self
+                .traffic
+                .as_ref()
+                .map_or_else(|| Arc::from(""), |t| t.service.clone()),
+            state: self.state,
+            wake_role: self.wake_role,
+            status: self.status,
+            headers_us: self.headers.map(|t| t.as_micros()),
+            elapsed_us: self.started.elapsed().as_micros(),
+            admission_us: self.admission.map(|t| t.as_micros()),
+            upstream_headers_us: self.upstream_headers.map(|t| t.as_micros()),
+            input_bytes: self.input.as_ref().map_or(0, |n| n.load(Relaxed)),
+            output_bytes: self.output,
+            complete: self.complete,
+        });
     }
+}
+
+enum Direction {
+    Upload {
+        bytes: Arc<AtomicU64>,
+        traffic: Arc<Traffic>,
+    },
+    Download(RequestMetrics),
 }
 
 struct MeteredBody {
     body: Body,
-    bytes: Arc<AtomicU64>,
-    traffic: Arc<Traffic>,
-    response: Option<RequestMetrics>,
+    direction: Direction,
 }
 
 impl HttpBody for MeteredBody {
@@ -160,17 +186,25 @@ impl HttpBody for MeteredBody {
             && let Some(data) = f.data_ref()
         {
             let bytes = data.len() as u64;
-            self.bytes.fetch_add(bytes, Relaxed);
-            let total = if self.response.is_some() {
-                &self.traffic.output
-            } else {
-                &self.traffic.input
-            };
-            total.fetch_add(bytes, Relaxed);
+            match &mut self.direction {
+                Direction::Upload {
+                    bytes: count,
+                    traffic,
+                } => {
+                    count.fetch_add(bytes, Relaxed);
+                    traffic.input.fetch_add(bytes, Relaxed);
+                }
+                Direction::Download(record) => {
+                    record.output += bytes;
+                    if let Some(traffic) = &record.traffic {
+                        traffic.output.fetch_add(bytes, Relaxed);
+                    }
+                }
+            }
         }
         if (matches!(frame, Poll::Ready(None))
             || (matches!(frame, Poll::Ready(Some(Ok(_)))) && self.body.is_end_stream()))
-            && let Some(record) = &mut self.response
+            && let Direction::Download(record) = &mut self.direction
         {
             record.complete = true;
         }
@@ -194,7 +228,7 @@ mod tests {
     async fn counters_measure_body_bytes_in_both_directions() {
         let log = Arc::new(AccessLog::new().unwrap());
         let mut request = RequestMetrics::new(log, axum::http::Method::POST, "/api");
-        let traffic = Arc::<Traffic>::default();
+        let traffic = Arc::new(Traffic::new("test"));
         let input = request.input(Body::from("hello"), traffic.clone());
         assert_eq!(to_bytes(input, 10).await.unwrap().len(), 5);
         let res = request.response(axum::response::Response::new(Body::from("response")));

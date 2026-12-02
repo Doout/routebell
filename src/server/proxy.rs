@@ -77,8 +77,8 @@ pub(super) async fn proxy(State(ingress): State<Ingress>, req: Request<Body>) ->
         let host = req.headers().get(header::HOST).cloned();
         let response = route_request(&ingress, req, &mut metrics).await;
         log.record(
-            method.as_str(),
-            &path,
+            method,
+            path,
             host.as_ref().and_then(|h| h.to_str().ok()).unwrap_or(""),
             response.status().as_u16(),
             start,
@@ -145,7 +145,6 @@ async fn route_request(
         return (StatusCode::NOT_FOUND, "no matching route").into_response();
     };
     if let Some(m) = metrics {
-        m.service.clone_from(&route.dest.spec.service);
         m.state = "pre_admission";
         req = req.map(|body| m.input(body, route.traffic.clone()));
     }

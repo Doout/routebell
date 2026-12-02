@@ -184,7 +184,7 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
                 .find(|g| g.name == r.group)
                 .expect("validated group");
             Ok::<_, anyhow::Error>(Route {
-                traffic: Arc::default(),
+                traffic: Arc::new(ingress::Traffic::new(&r.service)),
                 priority: r.priority.unwrap_or(r.prefix.len() as i64),
                 hosts: r.hosts,
                 path_match: r.path_match,
@@ -243,10 +243,16 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
                 for route in &app.routes {
                     let (input, output) = route.traffic.take();
                     if input != 0 || output != 0 {
-                        app.access_log.as_ref().unwrap().emit(serde_json::json!({
-                            "event":"http_traffic", "service":route.dest.spec.service,
-                            "interval_us":(now-last).as_micros(), "input_bytes":input, "output_bytes":output
-                        }));
+                        app.access_log
+                            .as_ref()
+                            .unwrap()
+                            .emit(ingress::Record::Traffic {
+                                event: "http_traffic",
+                                service: route.traffic.service.clone(),
+                                interval_us: (now - last).as_micros(),
+                                input_bytes: input,
+                                output_bytes: output,
+                            });
                     }
                 }
                 last = now;
