@@ -9,6 +9,7 @@ mod path;
 mod reports;
 mod server;
 mod storage;
+mod trial;
 
 use anyhow::{Context, Result, bail, ensure};
 use config::Config;
@@ -18,6 +19,7 @@ async fn cli() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [op, rest @ ..] = args.as_slice() {
         match op.as_str() {
+            "try" => return trial::run(rest).await,
             "metrics-api" => return reports::serve(rest).await,
             "savings" | "explain" | "observe" => return reports::show(op, rest).await,
             _ => {}
@@ -69,7 +71,7 @@ async fn cli() -> Result<()> {
     ensure!(
         matches!(args.as_slice(), [op,_] if op=="serve" || op=="status" || op=="check")
             || matches!(args.as_slice(),[op,_,_] if op=="resume" || op=="maintenance"),
-        "usage: routebell check|serve|status CONFIG, maintenance|resume CONFIG GROUP, migrate check|export|docker ..., cert import-traefik CONFIG SOURCE [--dry-run], metrics-api [--port PORT], or savings|explain|observe [GROUP] [--seconds N]"
+        "usage: routebell try ORIGIN, check|serve|status CONFIG, maintenance|resume CONFIG GROUP, migrate check|export|docker ..., cert import-traefik CONFIG SOURCE [--dry-run], metrics-api [--port PORT], or savings|explain|observe [GROUP] [--seconds N]"
     );
     let config = Config::read(Path::new(&args[1]))?;
     if args[0] == "check" {

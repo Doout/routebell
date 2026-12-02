@@ -2,6 +2,29 @@
 
 Routebell is a reverse proxy that wakes idle Docker Compose services on demand. A request through the proxy can start a stopped service. A TCP connection to a paused service can resume it on its existing Docker address.
 
+## Try one service
+
+Set `ROUTEBELL_IMAGE` to a Routebell build with the `try` command. Join an existing Docker network and point the trial at a running HTTP service on it:
+
+```sh
+docker run --rm --network myapp_default -p 127.0.0.1:18080:8080 \
+  "$ROUTEBELL_IMAGE" try http://catalog:80 --listen 0.0.0.0:8080 --idle-ms 10000
+```
+
+Open `http://127.0.0.1:18080`, wait ten seconds, then reload. Routebell forwards the requests and logs `would_sleep` and `would_wake`. Only requests through this listener count. The trial needs no Docker socket, TLS setup, labels or migration. Ctrl-C ends it.
+
+To try real sleep on a disposable Compose service, give the trial access to Docker and select the service by its Compose project, network and service name:
+
+```sh
+docker run --rm --network myapp_default -p 127.0.0.1:18080:8080 \
+  --group-add "$(stat -c %g /var/run/docker.sock)" \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro "$ROUTEBELL_IMAGE" \
+  try http://catalog:80 --listen 0.0.0.0:8080 --idle-ms 10000 \
+  --action pause --project myapp --network myapp_default --ready-path /
+```
+
+Choose `--action stop` to release the service's memory. After the idle interval, a request through the trial resumes or starts the service and waits for the readiness path. Direct requests through another proxy cannot wake it. End the trial while the service is awake, or restore it with `docker compose unpause catalog` or `docker compose start catalog` as appropriate.
+
 ## Docker Compose
 
 Save [compose.yaml](examples/compose.yaml) and [routebell.json](examples/routebell.json) together on a Linux amd64 host with pull access to the image. Routebell pauses `catalog` after 30 idle seconds. A request to the proxy or to `catalog:80` from the same Docker network wakes it.
