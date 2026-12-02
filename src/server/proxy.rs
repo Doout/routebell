@@ -57,12 +57,25 @@ fn authority(request: &Request<Body>) -> Result<Option<Authority>> {
 }
 
 pub(super) async fn proxy(State(ingress): State<Ingress>, req: Request<Body>) -> Response {
-    if let Some(log) = &ingress.app.access_log {
+    let mut metrics = ingress
+        .app
+        .access_log
+        .as_ref()
+        .filter(|_| ingress.app.request_metrics)
+        .map(|log| {
+            ingress::RequestMetrics::new(log.clone(), req.method().clone(), req.uri().path())
+        });
+    let response = if let Some(log) = ingress
+        .app
+        .access_log
+        .as_ref()
+        .filter(|_| ingress.app.raw_access_log)
+    {
         let start = Instant::now();
         let method = req.method().clone();
         let path = req.uri().path().to_owned();
         let host = req.headers().get(header::HOST).cloned();
-        let response = route_request(&ingress, req).await;
+        let response = route_request(&ingress, req, &mut metrics).await;
         log.record(
             method.as_str(),
             &path,
@@ -70,9 +83,14 @@ pub(super) async fn proxy(State(ingress): State<Ingress>, req: Request<Body>) ->
             response.status().as_u16(),
             start,
         );
-        return response;
+        response
+    } else {
+        route_request(&ingress, req, &mut metrics).await
+    };
+    match metrics {
+        Some(m) => m.response(response),
+        None => response,
     }
-    route_request(&ingress, req).await
 }
 
 async fn within<T>(
@@ -85,7 +103,11 @@ async fn within<T>(
     }
 }
 
-async fn route_request(ingress: &Ingress, mut req: Request<Body>) -> Response {
+async fn route_request(
+    ingress: &Ingress,
+    mut req: Request<Body>,
+    metrics: &mut Option<ingress::RequestMetrics>,
+) -> Response {
     if req.uri().scheme().is_some()
         || req.uri().authority().is_some()
         || !req.uri().path().starts_with('/')
@@ -122,6 +144,11 @@ async fn route_request(ingress: &Ingress, mut req: Request<Body>) -> Response {
     else {
         return (StatusCode::NOT_FOUND, "no matching route").into_response();
     };
+    if let Some(m) = metrics {
+        m.service.clone_from(&route.dest.spec.service);
+        m.state = "pre_admission";
+        req = req.map(|body| m.input(body, route.traffic.clone()));
+    }
     let start = Instant::now();
     let deadline = route.deadline.map(|limit| start + limit);
     if let Some(timeout) = ingress.app.read_timeout {
@@ -173,16 +200,23 @@ async fn route_request(ingress: &Ingress, mut req: Request<Body>) -> Response {
         Ok(middleware::RequestOutcome::Respond(response)) => return response,
         Ok(middleware::RequestOutcome::Continue(prepared)) => prepared,
     };
-    let mut response = within(deadline, dispatch(&ingress.app, route, req, websocket))
-        .await
-        .unwrap_or_else(|_| {
-            (StatusCode::GATEWAY_TIMEOUT, "route deadline expired").into_response()
-        });
+    let mut response = within(
+        deadline,
+        dispatch(&ingress.app, route, req, websocket, metrics),
+    )
+    .await
+    .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, "route deadline expired").into_response());
     prepared.apply_response(&mut response);
     response
 }
 
-async fn dispatch(app: &App, route: &Route, mut req: Request<Body>, websocket: bool) -> Response {
+async fn dispatch(
+    app: &App,
+    route: &Route,
+    mut req: Request<Body>,
+    websocket: bool,
+    metrics: &mut Option<ingress::RequestMetrics>,
+) -> Response {
     if route.strip {
         match rewrite(req.uri(), &route.prefix) {
             Ok(uri) => *req.uri_mut() = uri,
@@ -190,6 +224,16 @@ async fn dispatch(app: &App, route: &Route, mut req: Request<Body>, websocket: b
         }
     }
     let pin = || route.dest.instance.load_full();
+    let admission = metrics.as_ref().map(|_| Instant::now());
+    if let Some(m) = metrics {
+        let current = route.dest.instance.load();
+        m.state = match current.as_deref() {
+            Some(i) if i.paused => "warm",
+            Some(i) if i.origin.is_some() => "hot",
+            _ => "cold",
+        };
+        m.wake_role = "pending";
+    }
     let (guard, instance) = match &route.group {
         Some(group) => match group.admit_with(&route.dest.spec.service, pin).await {
             Ok((guard, instance)) => (Some(guard), instance),
@@ -203,6 +247,13 @@ async fn dispatch(app: &App, route: &Route, mut req: Request<Body>, websocket: b
         },
         None => (None, pin()),
     };
+    if let Some(m) = metrics {
+        m.wake_role = guard.as_ref().map_or("untracked", |g| g.wake_role);
+        if m.state == "hot" && matches!(m.wake_role, "started" | "joined") {
+            m.state = "starting";
+        }
+        m.admission = admission.map(|t| t.elapsed());
+    }
     let Some(origin) = instance.as_ref().and_then(|i| i.origin.as_ref()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -221,7 +272,12 @@ async fn dispatch(app: &App, route: &Route, mut req: Request<Body>, websocket: b
             None => response,
         })
     };
-    match exchange.await {
+    let start = metrics.as_ref().map(|_| Instant::now());
+    let result = exchange.await;
+    if let Some(m) = metrics {
+        m.upstream_headers = start.map(|t| t.elapsed());
+    }
+    match result {
         Err(_) => (StatusCode::BAD_GATEWAY, "upstream exchange failed").into_response(),
         Ok(response) => response,
     }

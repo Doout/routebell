@@ -42,6 +42,9 @@ impl AccessLog {
             "time_unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
             "method":method, "host":host, "path":path, "status":status, "time_to_headers_us":started.elapsed().as_micros()
         });
+        self.emit(record);
+    }
+    pub fn emit(&self, record: serde_json::Value) {
         if self
             .tx
             .as_ref()

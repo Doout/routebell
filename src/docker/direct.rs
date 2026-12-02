@@ -26,6 +26,7 @@ pub(super) struct Policy {
 
 struct Target {
     policy: Policy,
+    project: String,
     pid: u32,
     paused: bool,
     quiet_since: Instant,
@@ -137,6 +138,7 @@ impl Docker {
                 targets.insert(
                     row.id,
                     Target {
+                        project: row.labels[PROJECT_LABEL].clone(),
                         policy,
                         pid: state.pid,
                         paused: state.paused,
@@ -203,6 +205,11 @@ impl Docker {
         target.paused = !paused;
         target.quiet_since = Instant::now();
         target.traffic = None;
+        // Publish watcher-initiated transitions immediately. A Docker event can arrive
+        // before the container list reflects the new state.
+        if self.projects.contains(&target.project) {
+            self.refresh_project(&target.project).await?;
+        }
         eprintln!("direct wake {action} {} TCP {port}", &id[..12]);
         Ok(())
     }

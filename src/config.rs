@@ -22,6 +22,8 @@ pub struct Config {
     pub route_timeout_ms: Option<u64>,
     #[serde(default)]
     pub access_log: bool,
+    #[serde(default)]
+    pub request_metrics: bool,
     #[serde(default = "yes")]
     pub tcp_nodelay: bool,
     pub tls: Option<Tls>,

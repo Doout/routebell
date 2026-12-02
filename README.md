@@ -84,3 +84,11 @@ curl --unix-socket /run/routebell-workloads/workloads.sock -X POST http://localh
 ## License
 
 [Apache 2.0](LICENSE).
+
+### Request metrics
+
+Set `request_metrics` to `true` to write structured JSON to stderr. Each HTTP request records the destination service, method, a redacted endpoint, status, request and response body bytes, time to response headers and elapsed time until the proxy finishes or abandons the body. The endpoint keeps common API segments and replaces other segments with `*`. Query strings and headers are omitted.
+
+The state describes the destination at admission. `cold` means the destination had no available origin, `warm` means Docker reported it paused, and `hot` means the origin was available. `starting` means an available origin still had a readiness wait. The wake role distinguishes the caller that started the wake from callers that joined it. Admission and upstream-header times are recorded separately. A WebSocket record covers the HTTP handshake.
+
+The proxy also emits per-route body-byte totals for each 15-second interval with traffic. These include ongoing HTTP transfers. With the Docker journald driver and log tag `routebell`, run `scripts/request_stats.py summary`, `scripts/request_stats.py calls` or `scripts/request_stats.py traffic`. Use `--since "1 hour ago"` and `--service NAME` to narrow the report. The private status socket exposes the count of dropped log records.
