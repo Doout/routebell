@@ -9,3 +9,4 @@
 !scripts/
 !scripts/compose_lifecycle.py
 !scripts/docker_candidate.py
+!scripts/metrics_api.py

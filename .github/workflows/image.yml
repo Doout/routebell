@@ -49,6 +49,7 @@ jobs:
           JSON
           docker run --rm --entrypoint docker "$IMAGE" compose version
           docker run --rm --entrypoint python3 "$IMAGE" /usr/local/lib/routebell/docker_candidate.py --help
+          docker run --rm --entrypoint python3 "$IMAGE" /usr/local/lib/routebell/metrics_api.py --help
           docker run --detach --name routebell-smoke --mount "type=bind,src=$smoke_cfg,dst=/etc/routebell/config.json,readonly" "$IMAGE"
           trap 'docker logs routebell-smoke; docker rm -f routebell-smoke' EXIT
           for attempt in {1..30}; do
