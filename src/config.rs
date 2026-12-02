@@ -65,6 +65,9 @@ pub struct Service {
     pub service: String,
     pub port: Option<u16>,
     pub ready_path: Option<String>,
+    #[serde(default)]
+    pub docker_health: bool,
+    pub stop_timeout_secs: Option<u64>,
     pub upstream: Option<String>,
     pub project: Option<String>,
     pub network: Option<String>,
@@ -246,11 +249,6 @@ impl Config {
                 "invalid policy for {}",
                 g.name
             );
-            ensure!(
-                !g.compose_only || !self.tracking || !g.tracking,
-                "compose_only requires tracking disabled for {}",
-                g.name
-            );
             ensure!(!g.members.is_empty(), "empty group {}", g.name);
             for m in &g.members {
                 ensure!(
@@ -268,6 +266,8 @@ impl Config {
                     ensure!(
                         m.port.is_none()
                             && m.ready_path.is_none()
+                            && !m.docker_health
+                            && m.stop_timeout_secs.is_none()
                             && m.project.is_none()
                             && m.network.is_none()
                             && m.compose_service.is_none()
@@ -280,6 +280,11 @@ impl Config {
                         .with_context(|| format!("invalid fixed upstream for {}", m.service))?;
                     continue;
                 }
+                ensure!(
+                    !tracked || !g.compose_only || m.project.is_some(),
+                    "Compose lifecycle member {} requires an explicit project",
+                    m.service
+                );
                 let project = m
                     .project
                     .as_deref()
@@ -307,14 +312,25 @@ impl Config {
                         );
                     }
                 }
+                let readiness_valid = match &m.ready_path {
+                    Some(path) => {
+                        !m.docker_health
+                            && path.starts_with('/')
+                            && !path.starts_with("//")
+                            && path.parse::<axum::http::uri::PathAndQuery>().is_ok()
+                    }
+                    None => m.docker_health,
+                };
                 ensure!(
-                    m.port.is_some_and(|port| port > 0)
-                        && m.ready_path.as_deref().is_some_and(|path| {
-                            path.starts_with('/')
-                                && !path.starts_with("//")
-                                && path.parse::<axum::http::uri::PathAndQuery>().is_ok()
-                        }),
-                    "invalid readiness endpoint for {}",
+                    m.port.is_some_and(|port| port > 0) && readiness_valid,
+                    "invalid readiness check for {}",
+                    m.service
+                );
+                ensure!(
+                    m.stop_timeout_secs
+                        .is_none_or(|seconds| (1..=120).contains(&seconds)
+                            && (seconds + 8) * 1000 <= g.wait_ms),
+                    "stop timeout for {} must leave eight seconds within the group deadline",
                     m.service
                 );
             }

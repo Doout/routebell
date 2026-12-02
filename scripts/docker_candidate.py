@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+
+from compose_lifecycle import apply_groups
 import re
 import shutil
 import subprocess
@@ -71,10 +73,12 @@ def parse_json(data, failure):
         raise ExportError(failure) from None
 
 
-def listed_ids(docker, running_only):
+def listed_ids(docker, running_only, project=None):
     args = [docker, "ps", "--no-trunc", "--format", "{{.ID}}"]
     if not running_only:
         args.append("--all")
+    if project is not None:
+        args.extend(("--filter", f"label=com.docker.compose.project={project}"))
     identifiers = command(args, "Docker could not list containers").decode("ascii", errors="replace").splitlines()
     if any(not CONTAINER_ID.fullmatch(value) for value in identifiers) or len(set(identifiers)) != len(identifiers):
         raise ExportError("Docker returned an invalid container ID list")
@@ -132,8 +136,15 @@ def parse_record(data, requested):
     return container, Snapshot(project, service, tuple(networks[:-1]), routing if enabled else {})
 
 
-def snapshot(docker, running_only):
-    selected = listed_ids(docker, running_only)
+def snapshot(docker, running_only, lifecycle_projects=()):
+    def selection():
+        ids = listed_ids(docker, running_only)
+        if running_only:
+            for project in lifecycle_projects:
+                ids.update(listed_ids(docker, False, project))
+        return ids
+
+    selected = selection()
     records = {}
     order = sorted(selected)
     for offset in range(0, len(order), 128):
@@ -145,7 +156,7 @@ def snapshot(docker, running_only):
             if identifier in records:
                 raise ExportError("Docker returned a duplicate container inspection")
             records[identifier] = record
-    if set(records) != selected or listed_ids(docker, running_only) != selected:
+    if set(records) != selected or selection() != selected:
         raise ExportError("Docker containers changed while reading the snapshot; retry the export")
     return [record for record in records.values() if record is not None]
 
@@ -308,7 +319,17 @@ def write_private(path, data):
 
 
 def export(args):
-    projects = project_inputs(snapshot(args.docker, args.running_only))
+    specs = {}
+    for compose in args.lifecycle_compose:
+        raw = command([args.docker, "compose", "-f", compose, "config", "--format", "json"],
+                      "could not resolve lifecycle Compose labels")
+        model = parse_json(raw, "invalid lifecycle Compose model")
+        project = model["name"]
+        if not IDENTIFIER.fullmatch(project) or project in specs:
+            raise ExportError("invalid or duplicate lifecycle Compose project")
+        specs[project] = model["services"]
+    records = snapshot(args.docker, args.running_only, specs)
+    projects = project_inputs(records)
     tls = absolutize_tls(args.tls)
     expected_domains = set()
     candidates = []
@@ -362,6 +383,10 @@ def export(args):
         config["route_timeout_ms"] = 0
     if args.access_log:
         config["access_log"] = True
+    try:
+        apply_groups(config, specs, records)
+    except ValueError as error:
+        raise ExportError(str(error)) from None
     return config
 
 
@@ -388,6 +413,8 @@ def main():
     parser.add_argument("--tls", type=Path, required=True, help="Absolute path to the target Routebell TLS JSON.")
     parser.add_argument("--accept-tls-domains", action="store_true", required=True,
                         help="Acknowledge that certificates are now managed through the target TLS configuration.")
+    parser.add_argument("--lifecycle-compose", type=Path, action="append", default=[],
+                        help="Read Routebell lifecycle labels from a Compose file and include its stopped services.")
     parser.add_argument("--running-only", action="store_true", help="Exclude exited containers from this snapshot.")
     parser.add_argument("--https-redirect-port", type=integer_in_range(65535),
                         help="Enable a loopback HTTP listener with a permanent redirect to this HTTPS port.")

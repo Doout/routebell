@@ -73,8 +73,8 @@ struct Discovery {
     network: String,
     service: String,
     port: u16,
-    ready_path: String,
     compose_only: bool,
+    tracked: bool,
 }
 
 pub struct Docker {
@@ -127,11 +127,8 @@ impl Docker {
                                 .unwrap_or(&member.service)
                                 .clone(),
                             port: member.port.context("Docker backend requires a port")?,
-                            ready_path: member
-                                .ready_path
-                                .clone()
-                                .context("Docker backend requires a readiness path")?,
                             compose_only: group.compose_only,
+                            tracked: config.tracking && group.tracking,
                         }),
                         None,
                     )
@@ -216,10 +213,20 @@ impl Docker {
             let mut matches = rows.iter().filter(|row| {
                 let group = row.labels.get(GROUP_LABEL);
                 let legacy_group = row.labels.get(LEGACY_GROUP_LABEL);
+                let enrolled = if discovery.compose_only {
+                    !discovery.tracked
+                        || (group.is_none_or(|value| value == &dest.group_name)
+                            && legacy_group.is_none_or(|value| value == &dest.group_name)
+                            && row
+                                .network_settings
+                                .networks
+                                .contains_key(&discovery.network))
+                } else {
+                    group.or(legacy_group) == Some(&dest.group_name)
+                        && legacy_group.is_none_or(|value| value == &dest.group_name)
+                };
                 row.labels.get(PROJECT_LABEL) == Some(&discovery.project)
-                    && (discovery.compose_only
-                        || (group.or(legacy_group) == Some(&dest.group_name)
-                            && legacy_group.is_none_or(|value| value == &dest.group_name)))
+                    && enrolled
                     && row.labels.get(SERVICE_LABEL) == Some(&discovery.service)
                     && !row
                         .labels
@@ -416,5 +423,26 @@ mod tests {
                 "current={current:?} legacy={legacy:?}"
             );
         }
+    }
+    #[test]
+    fn tracked_compose_members_require_the_exact_project_service_and_network() {
+        let mut config = config(json!([
+            {"service":"web","project":"a","network":"blue","port":8000,"docker_health":true,"stop_timeout_secs":60}
+        ]));
+        config.tracking = true;
+        config.groups[0].wait_ms = 90_000;
+        config.validate().unwrap();
+        let docker = Docker::new(&config).unwrap();
+        let row = container("a", false);
+        docker.publish_project("a", &[row]).unwrap();
+        assert!(docker.destinations["web"].instance.load().is_some());
+        let mut row = container("a", false);
+        row.network_settings.networks.remove("blue");
+        docker.publish_project("a", &[row]).unwrap();
+        assert!(docker.destinations["web"].instance.load().is_none());
+        let mut row = container("a", false);
+        row.labels.insert(GROUP_LABEL.into(), "other".into());
+        docker.publish_project("a", &[row]).unwrap();
+        assert!(docker.destinations["web"].instance.load().is_none());
     }
 }

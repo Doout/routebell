@@ -3,25 +3,52 @@ use crate::lifecycle::Backend;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
+use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerInspection {
+    state: ContainerState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerState {
+    running: bool,
+    health: Option<ContainerHealth>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerHealth {
+    status: String,
+}
 
 impl Docker {
     pub async fn healthy(&self, member: &str) -> bool {
         let dest = &self.destinations[member];
-        let Some(discovery) = &dest.discovery else {
-            return false;
-        };
         let Some(instance) = dest.instance.load_full() else {
             return false;
         };
         let Some(addr) = instance.address else {
             return false;
         };
-        self.probes
-            .get(format!("http://{addr}{}", discovery.ready_path))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
+        let healthy = if dest.spec.docker_health {
+            let Some(id) = instance.docker_id.as_deref() else {
+                return false;
+            };
+            self.container_healthy(id).await.unwrap_or(false)
+        } else if let Some(path) = &dest.spec.ready_path {
+            self.probes
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        } else {
+            false
+        };
+        healthy
             && dest
                 .instance
                 .load()
@@ -29,12 +56,28 @@ impl Docker {
                 .is_some_and(|now| Arc::ptr_eq(now, &instance))
     }
 
+    async fn container_healthy(&self, id: &str) -> Result<bool> {
+        let inspection: ContainerInspection = self
+            .request(Method::GET, &format!("/containers/{id}/json"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(inspection.state.running
+            && inspection
+                .state
+                .health
+                .is_some_and(|health| health.status == "healthy"))
+    }
+
     pub(super) async fn change_running(&self, member: &str, run: bool) -> Result<()> {
         let dest = self.destinations.get(member).context("unknown member")?;
         let discovery = dest
             .discovery
             .as_ref()
-            .filter(|discovery| dest.group.get().is_some() && !discovery.compose_only)
+            .filter(|discovery| dest.group.get().is_some() && discovery.tracked)
             .context("service is not enrolled for lifecycle operations")?;
         self.refresh_project(&discovery.project).await?;
         let instance = dest.instance.load_full();
@@ -49,10 +92,15 @@ impl Docker {
             .docker_id
             .as_deref()
             .context("instance has no Docker ID")?;
-        let action = if run { "start" } else { "stop?t=2" };
+        let (action, timeout) = if run {
+            ("start".into(), 10)
+        } else {
+            let grace = dest.spec.stop_timeout_secs.unwrap_or(2);
+            (format!("stop?t={grace}"), grace + 8)
+        };
         let response = self
             .request(Method::POST, &format!("/containers/{id}/{action}"))
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(timeout))
             .send()
             .await?;
         if response.status() != StatusCode::NOT_MODIFIED {
@@ -76,8 +124,13 @@ impl Backend for Docker {
             .map_err(|e| format!("{e:#}"))
     }
     async fn ready(&self, member: &str) -> Result<(), String> {
+        let poll_interval = if self.destinations[member].spec.docker_health {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(30)
+        };
         while !self.healthy(member).await {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(poll_interval).await;
         }
         Ok(())
     }
