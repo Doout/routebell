@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use wayframe_http::forward::Origin;
 
 use crate::{
-    config::{Config, Service},
+    config::{Config, IdleAction, Service},
     lifecycle::Group,
 };
 
@@ -57,6 +57,8 @@ pub struct Instance {
     address: Option<SocketAddr>,
     pub origin: Option<Origin>,
     running: bool,
+    paused: bool,
+    resumed: bool,
 }
 
 /// The warm path reads only this published snapshot.
@@ -73,8 +75,9 @@ struct Discovery {
     network: String,
     service: String,
     port: u16,
-    ready_path: String,
     compose_only: bool,
+    tracked: bool,
+    idle_action: IdleAction,
 }
 
 pub struct Docker {
@@ -103,6 +106,8 @@ impl Docker {
                             address: None,
                             origin: Some(origin),
                             running: true,
+                            paused: false,
+                            resumed: false,
                         })),
                     )
                 } else {
@@ -127,11 +132,9 @@ impl Docker {
                                 .unwrap_or(&member.service)
                                 .clone(),
                             port: member.port.context("Docker backend requires a port")?,
-                            ready_path: member
-                                .ready_path
-                                .clone()
-                                .context("Docker backend requires a readiness path")?,
                             compose_only: group.compose_only,
+                            tracked: config.tracking && group.tracking,
+                            idle_action: member.idle_action.unwrap_or(group.idle_action),
                         }),
                         None,
                     )
@@ -216,10 +219,20 @@ impl Docker {
             let mut matches = rows.iter().filter(|row| {
                 let group = row.labels.get(GROUP_LABEL);
                 let legacy_group = row.labels.get(LEGACY_GROUP_LABEL);
+                let enrolled = if discovery.compose_only {
+                    !discovery.tracked
+                        || (group.is_none_or(|value| value == &dest.group_name)
+                            && legacy_group.is_none_or(|value| value == &dest.group_name)
+                            && row
+                                .network_settings
+                                .networks
+                                .contains_key(&discovery.network))
+                } else {
+                    group.or(legacy_group) == Some(&dest.group_name)
+                        && legacy_group.is_none_or(|value| value == &dest.group_name)
+                };
                 row.labels.get(PROJECT_LABEL) == Some(&discovery.project)
-                    && (discovery.compose_only
-                        || (group.or(legacy_group) == Some(&dest.group_name)
-                            && legacy_group.is_none_or(|value| value == &dest.group_name)))
+                    && enrolled
                     && row.labels.get(SERVICE_LABEL) == Some(&discovery.service)
                     && !row
                         .labels
@@ -228,6 +241,7 @@ impl Docker {
             });
             let candidate = matches.next();
             let unique = matches.next().is_none();
+            let old = dest.instance.load();
             let next = candidate
                 .filter(|_| unique)
                 .map(|row| -> Result<Instance> {
@@ -236,6 +250,7 @@ impl Docker {
                         "invalid Docker ID"
                     );
                     let running = row.state == "running";
+                    let paused = row.state == "paused";
                     let address = row
                         .network_settings
                         .networks
@@ -243,18 +258,27 @@ impl Docker {
                         .and_then(|net| net.ip.parse::<IpAddr>().or_else(|_| net.ipv6.parse()).ok())
                         .filter(|_| running)
                         .map(|ip| SocketAddr::new(ip, discovery.port));
+                    let resumed = running
+                        && old.as_ref().is_some_and(|previous| {
+                            previous.docker_id.as_ref() == Some(&row.id)
+                                && (previous.paused || previous.resumed)
+                        });
                     Ok(Instance {
                         docker_id: Some(row.id.clone()),
                         origin: address.map(|a| format!("http://{a}").parse()).transpose()?,
                         address,
                         running,
+                        paused,
+                        resumed,
                     })
                 })
                 .transpose()?;
-            let old = dest.instance.load();
             let unchanged = match (old.as_ref(), next.as_ref()) {
                 (Some(a), Some(b)) => {
-                    a.docker_id == b.docker_id && a.address == b.address && a.running == b.running
+                    a.docker_id == b.docker_id
+                        && a.address == b.address
+                        && a.running == b.running
+                        && a.paused == b.paused
                 }
                 (None, None) => true,
                 _ => false,
@@ -416,5 +440,66 @@ mod tests {
                 "current={current:?} legacy={legacy:?}"
             );
         }
+    }
+    #[test]
+    fn tracked_compose_members_require_the_exact_project_service_and_network() {
+        let mut config = config(json!([
+            {"service":"web","project":"a","network":"blue","port":8000,"docker_health":true,"stop_timeout_secs":60}
+        ]));
+        config.tracking = true;
+        config.groups[0].wait_ms = 90_000;
+        config.validate().unwrap();
+        let docker = Docker::new(&config).unwrap();
+        let row = container("a", false);
+        docker.publish_project("a", &[row]).unwrap();
+        assert!(docker.destinations["web"].instance.load().is_some());
+        let mut row = container("a", false);
+        row.network_settings.networks.remove("blue");
+        docker.publish_project("a", &[row]).unwrap();
+        assert!(docker.destinations["web"].instance.load().is_none());
+        let mut row = container("a", false);
+        row.labels.insert(GROUP_LABEL.into(), "other".into());
+        docker.publish_project("a", &[row]).unwrap();
+        assert!(docker.destinations["web"].instance.load().is_none());
+    }
+    #[test]
+    fn unpause_resumes_the_existing_instance_and_a_restart_requires_cold_readiness() {
+        let config = config(json!([
+            {"service":"web","project":"a","network":"blue","port":8000,"docker_health":true}
+        ]));
+        let docker = Docker::new(&config).unwrap();
+        for (state, address, resumed) in [
+            ("running", true, false),
+            ("paused", false, false),
+            ("running", true, true),
+            ("exited", false, false),
+            ("running", true, false),
+        ] {
+            let mut row = container("a", false);
+            row.state = state.into();
+            docker.publish_project("a", &[row]).unwrap();
+            let instance = docker.destinations["web"].instance.load_full().unwrap();
+            assert_eq!(instance.origin.is_some(), address, "{state}");
+            assert_eq!(instance.resumed, resumed, "{state}");
+        }
+    }
+    #[test]
+    fn member_idle_action_can_override_the_group_default() {
+        let mut config = config(json!([
+            {"service":"web","project":"a","network":"blue","port":8000,"ready_path":"/","idle_action":"stop"},
+            {"service":"db","project":"a","network":"blue","port":5432,"docker_health":true}
+        ]));
+        config.groups[0].idle_action = IdleAction::Pause;
+        config.validate().unwrap();
+        let docker = Docker::new(&config).unwrap();
+        let action = |service| {
+            docker.destinations[service]
+                .discovery
+                .as_ref()
+                .unwrap()
+                .idle_action
+        };
+        assert!(matches!(action("web"), IdleAction::Stop));
+        assert!(matches!(action("db"), IdleAction::Pause));
     }
 }
