@@ -74,6 +74,8 @@ jobs:
         run: python3 fixture/direct_wake.py "$IMAGE"
       - name: Live discovery end-to-end test
         run: bash fixture/live-discovery.sh "$IMAGE"
+      - name: Test trial mode
+        run: sh fixture/trial.sh "$IMAGE"
       - name: Managed network end-to-end test
         run: experimental/network/test-in-docker.sh "$IMAGE"
       - name: Publish to GitHub Container Registry
