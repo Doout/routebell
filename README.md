@@ -20,6 +20,32 @@ GitHub Actions publishes a Linux amd64 image for each commit on `main` as
 writable state directory. Routes to Docker containers also need access to
 the Docker socket and to the upstream container networks.
 
+## Wake on a Docker service name
+
+On Linux, Routebell can pause a Compose service and resume it when a TCP request
+arrives on its existing Docker address. Add a label to the target service:
+
+```yaml
+services:
+  catalog:
+    labels:
+      io.routebell.direct.port: "8081"
+```
+
+Callers keep using `http://catalog:8081`. On the Routebell container, mount
+the Docker socket and `/proc:/host/proc:ro`, and set
+`ROUTEBELL_HOST_PROC=/host/proc`. A native installation can use `/proc`.
+Set `ROUTEBELL_DIRECT_PROJECT` to limit enrollment to one Compose project.
+Run one watcher per target. Use a service with its own network namespace
+and keep it outside tracked lifecycle groups.
+
+Routebell pauses after five minutes without inbound or outbound TCP traffic
+in the container's namespace. Override the delay with
+`io.routebell.direct.idle-ms`. While paused, the container keeps its memory,
+address and listening socket. Routebell checks the port's socket queues and
+resumes the process to handle the original request. Background jobs are frozen
+while paused. An intentionally stopped container stays stopped.
+
 ## Try it with Docker Compose
 
 Use a Linux host with Docker Engine API 1.44 or newer, the Compose plugin, Python 3.12+, OpenSSL and curl. Routebell needs access to the Docker socket and the containers' network.

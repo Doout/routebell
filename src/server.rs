@@ -249,6 +249,11 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         header_timeout: app.read_timeout.unwrap_or(Limits::default().header_timeout),
         ..Default::default()
     };
+    let (stop_direct, stop_signal) = tokio::sync::watch::channel(false);
+    let watcher = docker
+        .direct_proc
+        .clone()
+        .map(|root| tokio::spawn(docker.clone().watch_direct(root, stop_signal)));
     let result = tokio::try_join!(
         serve_tcp(ingress, primary, limits.clone(), tls, shutdown()),
         async {
@@ -272,6 +277,10 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         },
         serve_unix(admin, control, Limits::default(), shutdown())
     );
+    stop_direct.send_replace(true);
+    if let Some(watcher) = watcher {
+        watcher.await?;
+    }
     if let Some(renewal) = renewal {
         renewal.stop().await?;
     }
