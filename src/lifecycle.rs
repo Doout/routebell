@@ -466,7 +466,10 @@ impl Group {
             return Err(AdmissionError::Maintenance);
         }
         state.active += 1;
-        Ok(ActivityGuard(self.clone()))
+        Ok(ActivityGuard {
+            group: self.clone(),
+            wake_role: "ready",
+        })
     }
 
     /// Pin the discovered destination while its readiness and admission share the same lock.
