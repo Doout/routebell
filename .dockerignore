@@ -1,0 +1,11 @@
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!NOTICE
+!src/
+!src/**
+!scripts/
+!scripts/compose_lifecycle.py
+!scripts/docker_candidate.py

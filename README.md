@@ -12,6 +12,14 @@ cd routebell
 cargo build --locked --release
 ```
 
+## Run the image
+
+GitHub Actions publishes a Linux amd64 image for each commit on `main` as
+`ghcr.io/doout/routebell:sha-<full-commit-sha>`. Mount your configuration at
+`/etc/routebell/config.json`. Mount any referenced certificate files and a
+writable state directory. Routes to Docker containers also need access to
+the Docker socket and to the upstream container networks.
+
 ## Try it with Docker Compose
 
 Use a Linux host with Docker Engine API 1.44 or newer, the Compose plugin, Python 3.12+, OpenSSL and curl. Routebell needs access to the Docker socket and the containers' network.
