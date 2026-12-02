@@ -1,0 +1,15 @@
+/target/
+/fixture/.run/
+/fixture/results/
+/measurements/
+__pycache__/
+
+# Local migration inputs and state may contain credentials.
+/.env
+/acme.json
+/compose-resolved.json
+/routebell.candidate.json
+/routebell-migration-state/
+/routebell-migration.sock
+/routebell-migration.sock.lock
+/private/

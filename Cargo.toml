@@ -1,0 +1,42 @@
+[package]
+name = "routebell"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "Reverse proxy with lifecycle management for Docker services"
+repository = "https://github.com/Doout/routebell"
+edition = "2024"
+publish = false
+
+[features]
+tls-fixture = []
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
+http-body = "1"
+axum = "0.8"
+base64 = "0.22"
+futures-util = "0.3"
+instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
+x509-parser = "0.18"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "sync", "time", "test-util"] }
+wayframe-http = { git = "https://github.com/Doout/wayframe.git", rev = "940a30dd85290e851a7391cc1efc1deb3f64d588" }
+wayframe-listeners = { git = "https://github.com/Doout/wayframe.git", rev = "940a30dd85290e851a7391cc1efc1deb3f64d588" }
+htauth = "0.1.2"
+sha1 = "0.10"
+subtle = "2"
+bcrypt = "0.18"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+rcgen = "0.14"
