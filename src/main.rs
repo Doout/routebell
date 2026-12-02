@@ -7,6 +7,7 @@ mod middleware;
 mod migrate;
 mod path;
 mod server;
+mod storage;
 
 use anyhow::{Context, Result, bail, ensure};
 use config::Config;

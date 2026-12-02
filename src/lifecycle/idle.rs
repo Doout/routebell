@@ -67,14 +67,31 @@ impl Group {
 
     pub(super) async fn stop_members(&self) {
         let mut failures = Vec::new();
+        let mut transitioned = false;
         for &i in self.order.iter().rev() {
             let name = &self.nodes[i].name;
             match tokio::time::timeout(self.policy.wait, self.backend.stop(name)).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(changed)) => transitioned |= changed,
                 Ok(Err(e)) => failures.push(format!("stop {name}: {e}")),
                 Err(_) => failures.push(format!("stop deadline for {name}")),
             }
         }
+        let record = if transitioned && failures.is_empty() && !self.state.lock().unwrap().restop {
+            let at = time::OffsetDateTime::now_utc();
+            let path = self.sleep_marker.clone();
+            let entry = super::SleepRecord {
+                at,
+                members: self.enrollment.clone(),
+            };
+            let result =
+                tokio::task::spawn_blocking(move || crate::storage::save_json(&path, &entry))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+            Some((at, result))
+        } else {
+            None
+        };
         let mut s = self.state.lock().unwrap();
         if failures.is_empty() {
             s.phase = if s.restop {
@@ -83,6 +100,16 @@ impl Group {
                 Phase::Asleep
             };
             s.last_stop_error = None;
+            if let Some((when, result)) = record {
+                s.slept_at = Some(when);
+                match result {
+                    Ok(()) => s.persistent_writes += 1,
+                    Err(error) => {
+                        eprintln!("could not persist sleep time for {}: {error}", self.name);
+                        s.last_stop_error = Some(format!("persist last sleep: {error}"));
+                    }
+                }
+            }
             s.retry_stop_at = None;
         } else {
             s.phase = Phase::Awake;

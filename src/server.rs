@@ -8,7 +8,7 @@ use crate::{
     lifecycle::{Group, Member, Policy},
     middleware,
 };
-use admin::{bind_admin, manage, status};
+use admin::{bind_admin, manage, status, wake};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Router,
@@ -86,7 +86,11 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         }
         None => None,
     };
-    let (admin, _socket) = bind_admin(&config.admin_socket).await?;
+    let (admin, _socket) = bind_admin(&config.admin_socket, 0o600).await?;
+    let workload_socket = match &config.workload_socket {
+        Some(path) => Some(bind_admin(path, 0o660).await?),
+        None => None,
+    };
     let docker = Arc::new(Docker::new(&config)?);
     let events = docker
         .subscribe()
@@ -122,6 +126,13 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
             .members
             .iter()
             .map(|m| Member {
+                project: m
+                    .project
+                    .as_ref()
+                    .or(config.project.as_ref())
+                    .expect("validated Docker project")
+                    .clone(),
+                compose_service: m.compose_service.as_ref().unwrap_or(&m.service).clone(),
                 name: m.service.clone(),
                 dependencies: m.depends_on.clone(),
             })
@@ -219,8 +230,11 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
     for (project, stream) in events {
         tokio::spawn(docker.clone().watch(project, stream));
     }
-    let control = Router::new()
+    let workloads = Router::new()
         .route("/status", get(status))
+        .route("/wake/{group}", post(wake));
+    let control = workloads
+        .clone()
         .route("/{op}/{group}", post(manage))
         .with_state(app.clone());
     let data = |secure| {
@@ -241,6 +255,18 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
             if let Some(listener) = http {
                 let data = data(false);
                 serve_tcp(listener, data, limits.clone(), None, shutdown()).await?;
+            }
+            Ok(())
+        },
+        async {
+            if let Some((listener, _socket)) = workload_socket {
+                serve_unix(
+                    listener,
+                    workloads.with_state(app.clone()),
+                    Limits::default(),
+                    shutdown(),
+                )
+                .await?;
             }
             Ok(())
         },
