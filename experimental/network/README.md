@@ -1,33 +1,43 @@
-# Managed network pilot
+# Managed networks
 
-The Linux driver gives an enrolled service a reserved IPv4 address on a dedicated Compose network. Other endpoints route connections to that address through the gateway. Routebell accepts TCP, starts the destination and its dependencies through Docker, waits for readiness, and relays both directions. A live stream holds both its managed caller and destination awake. TLS passes through to the application.
+On a Routebell network, a TCP connection to `catalog:80` can wake a stopped `catalog` container. The service keeps its reserved IPv4 address, so callers can also reconnect using a cached address. Routebell starts the service and its dependencies, waits for readiness, then forwards the connection. TLS terminates at the application.
 
-Docker supplies the network name records while the container runs. A network-local DNS resolver serves the same addresses for stopped services. Isolated bridge ports and destination-specific forwarding rules keep the gateway in the path. Routebell can run in Docker with host networking before the application network exists.
-
-## Run the end-to-end test
-
-From the repository root, build the image for your Docker host and run the test. The script starts a disposable privileged Docker Engine with a Unix-only API, installs the driver inside it, and removes the engine and its volume on exit.
-
-```sh
-docker build -t routebell:managed-e2e .
-experimental/network/test-in-docker.sh routebell:managed-e2e
-```
-
-The fixture exercises three applications on the same port, cold DNS and cached addresses, dependency startup, server-first TCP, TLS certificate verification, half-close, traffic initiated by a managed service, overlapping wakes, idle shutdown, maintenance, Compose recreation and proxy restart.
+This experimental driver supports one internal IPv4 network on one Linux host and one TCP port per service. Use it for stacks that can run without internet access, published ports, or UDP application traffic.
 
 ## Compose configuration
 
-Select services with `io.routebell.network.port`. The default policy stops the service after five idle minutes. Optional labels are `io.routebell.network.group`, `io.routebell.network.idle-ms`, `io.routebell.network.idle-action` and `io.routebell.network.ready-path`. Configure a Docker health check when omitting the readiness path. Place Compose startup dependencies in the same Routebell group.
+Add network labels to each service Routebell should wake:
 
-```sh
-docker compose config --format json > /path/to/private/compose.json
-python3 experimental/network/topology.py /path/to/private/compose.json /path/to/private/network --subnet 172.30.91.0/24
+```yaml
+services:
+  catalog:
+    image: nginx:alpine
+    labels:
+      io.routebell.network.port: "80"
+      io.routebell.network.ready-path: "/"
 ```
 
-Choose an unused private /24. The output contains a Compose overlay, Routebell group and TCP route definitions, driver configuration and dnsmasq records. Preserve the reservations file across renders. Removed services retain their reservations so an old client address cannot silently point to another service. Apply the overlay whenever Compose creates the stack. The end-to-end fixture shows how these files fit together.
+| Label under `io.routebell.network.` | Meaning |
+| --- | --- |
+| `port` | Required. TCP port the application listens on. |
+| `ready-path` | HTTP path to check after wake. Omit it if the container has a Docker health check. |
+| `idle-ms` | Idle time before sleep. Defaults to `300000` (five minutes). |
+| `idle-action` | `stop` (default) or `pause`. |
+| `group` | Defaults to the service name. Put each service and its `depends_on` dependencies in the same group with the same idle policy. |
 
-The driver runs in the Docker host's network namespace and listens on a root-only Docker plugin socket. For reboot testing, start it as a host service before Docker, with its configuration and saved network ID on persistent storage. Start dnsmasq with the generated configuration and give the gateway a restart policy. On a disposable systemd host, the fixture's `--prepare` writes the test stack without starting it. Set `ROUTEBELL_TEST_DIR` to a persistent test directory, create the three workload containers, start the client and gateway, and run `e2e.py --boot-check` before and after reboot. That check persists the address obtained on the first boot.
+## Generate the network files
 
-## Coverage
+From the repository root, point `-f` at your Compose file and choose an unused private `/24` subnet.
 
-This pilot handles one single-host, IPv4, internal network and one configured TCP port per service. The network has no default egress route. UDP application traffic, IPv6, published ports, multiple attached networks and external egress require additional implementation and tests. Topology changes currently require re-rendering and reapplying the configuration. Use an isolated host for evaluation.
+```sh
+umask 077
+mkdir -p .routebell
+docker compose -f compose.yaml config --format json > .routebell/compose.json
+python3 experimental/network/topology.py .routebell/compose.json .routebell --subnet 172.30.91.0/24
+```
+
+Run `driver.py` on the Docker host with `.routebell/driver.json` as its argument. It listens on a root-only Docker plugin socket. Point dnsmasq at `.routebell/dns.conf` and add the groups and TCP routes from `.routebell/routes.json` to Routebell's configuration. Keep Routebell running on the host or in a container with host networking.
+
+Pass `-f compose.yaml -f .routebell/compose.network.json` whenever Compose creates or recreates the stack. Rerun the generator after changing the topology. Keep `reservations.json` across runs so cached addresses keep pointing to the same service. For reboot recovery, also preserve the driver's `driver.network-id` file and start the driver before Docker.
+
+For a working setup in a disposable Docker Engine, see the [end-to-end test](test-in-docker.sh) and its [stack configuration](e2e.py).

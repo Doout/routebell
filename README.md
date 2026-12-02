@@ -4,7 +4,7 @@ Routebell is a reverse proxy that wakes idle Docker Compose services on demand. 
 
 ## Docker Compose
 
-Choose Docker Compose or `docker run` below. On a Linux amd64 host with pull access to the GHCR image, save [compose.yaml](examples/compose.yaml) and [routebell.json](examples/routebell.json) in the same directory. The example proxies HTTP to `catalog` and pauses it after 30 idle seconds. Either a request to the proxy or a connection to `catalog:80` from another container on the network wakes it.
+Save [compose.yaml](examples/compose.yaml) and [routebell.json](examples/routebell.json) together on a Linux amd64 host with pull access to the image. Routebell pauses `catalog` after 30 idle seconds. A request to the proxy or to `catalog:80` from the same Docker network wakes it.
 
 ```yaml
 name: routebell-demo
@@ -39,7 +39,7 @@ curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/
 
 ## Docker run
 
-Compose starts the example backend and creates its network. Start Routebell on that network with `docker run`.
+To run Routebell separately, start just the example backend with Compose. Then attach Routebell to its network.
 
 ```sh
 export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
@@ -67,7 +67,7 @@ labels:
   io.routebell.lifecycle.ready-path: "/"
 ```
 
-The [Compose configuration generator](scripts/docker_candidate.py) reads these labels when you pass the stack's file with `--lifecycle-compose`. It reuses your Traefik routing labels. Regenerate the proxy configuration and restart Routebell after changing lifecycle labels. Use one enrollment mode per service.
+The [Compose configuration generator](scripts/docker_candidate.py) reads these labels when you pass the stack's file with `--lifecycle-compose`. It reuses your Traefik routing labels. Regenerate the proxy configuration and restart Routebell after changing lifecycle labels. Choose direct or lifecycle labels for each service.
 
 | Lifecycle label suffix | What it controls |
 | --- | --- |
@@ -78,4 +78,4 @@ The [Compose configuration generator](scripts/docker_candidate.py) reads these l
 | `ready-path` / `resume-ready-path` | HTTP readiness path after start and an optional path after unpause. The default readiness check uses Docker health. |
 | `stop-timeout-secs` | Grace period for Docker to stop the container. |
 
-To wake a **fully stopped** service by container name, see the [managed network driver and its labels](experimental/network/README.md#compose-configuration).
+To wake a stopped service by container name, see the [managed network driver and its labels](experimental/network/README.md#compose-configuration).
