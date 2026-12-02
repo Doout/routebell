@@ -1,3 +1,6 @@
+mod backend;
+mod events;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
@@ -10,15 +13,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwapOption;
-use async_trait::async_trait;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use wayframe_http::forward::Origin;
 
 use crate::{
     config::{Config, Service},
-    lifecycle::{Backend, Group},
+    lifecycle::Group,
 };
 
 const API: &str = "http://localhost/v1.44";
@@ -274,130 +276,6 @@ impl Docker {
             if started && let Some(group) = group {
                 group.external_start();
             }
-        }
-        Ok(())
-    }
-
-    /// Open the event stream before taking a snapshot. Repeat both after reconnect.
-    pub async fn subscribe(&self) -> Result<Vec<(String, reqwest::Response)>> {
-        let mut streams = Vec::new();
-        for project in &self.projects {
-            streams.push((project.clone(), self.subscribe_project(project).await?));
-        }
-        Ok(streams)
-    }
-
-    async fn subscribe_project(&self, project: &str) -> Result<reqwest::Response> {
-        let filters = serde_json::json!({
-            "type":["container"], "event":["create","start","die","destroy","rename","disconnect","pause","unpause"],
-            "label":[format!("{PROJECT_LABEL}={project}")]
-        }).to_string();
-        Ok(tokio::time::timeout(
-            Duration::from_secs(5),
-            self.request(Method::GET, "/events")
-                .query(&[("filters", filters)])
-                .send(),
-        )
-        .await??
-        .error_for_status()?)
-    }
-
-    pub async fn watch(self: Arc<Self>, project: String, mut events: reqwest::Response) {
-        loop {
-            // Any nonempty chunk indicates a selected lifecycle event. Refreshing the whole
-            // tiny enrolled set also covers multiple JSON events coalesced into one chunk.
-            match events.chunk().await {
-                Ok(Some(_)) => match self.refresh_project(&project).await {
-                    Ok(()) => continue,
-                    Err(e) => eprintln!("Docker discovery: {e:#}"),
-                },
-                Ok(None) => eprintln!("Docker event stream closed"),
-                Err(e) => eprintln!("Docker events: {e}"),
-            }
-            loop {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if let Ok(new_stream) = self.subscribe_project(&project).await
-                    && self.refresh_project(&project).await.is_ok()
-                {
-                    events = new_stream;
-                    break;
-                }
-            }
-        }
-    }
-
-    pub async fn healthy(&self, member: &str) -> bool {
-        let dest = &self.destinations[member];
-        let Some(discovery) = &dest.discovery else {
-            return false;
-        };
-        let Some(instance) = dest.instance.load_full() else {
-            return false;
-        };
-        let Some(addr) = instance.address else {
-            return false;
-        };
-        self.probes
-            .get(format!("http://{addr}{}", discovery.ready_path))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-            && dest
-                .instance
-                .load()
-                .as_ref()
-                .is_some_and(|now| Arc::ptr_eq(now, &instance))
-    }
-
-    async fn change_running(&self, member: &str, run: bool) -> Result<()> {
-        let dest = self.destinations.get(member).context("unknown member")?;
-        let discovery = dest
-            .discovery
-            .as_ref()
-            .filter(|discovery| dest.group.get().is_some() && !discovery.compose_only)
-            .context("service is not enrolled for lifecycle operations")?;
-        self.refresh_project(&discovery.project).await?;
-        let instance = dest.instance.load_full();
-        let Some(instance) = instance else {
-            ensure!(!run, "missing or ambiguous enrolled service {member}");
-            return Ok(());
-        };
-        if instance.running == run {
-            return Ok(());
-        }
-        let id = instance
-            .docker_id
-            .as_deref()
-            .context("instance has no Docker ID")?;
-        let action = if run { "start" } else { "stop?t=2" };
-        let response = self
-            .request(Method::POST, &format!("/containers/{id}/{action}"))
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?;
-        if response.status() != StatusCode::NOT_MODIFIED {
-            response.error_for_status()?;
-        }
-        self.refresh_project(&discovery.project).await?;
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl Backend for Docker {
-    async fn start(&self, member: &str) -> Result<(), String> {
-        self.change_running(member, true)
-            .await
-            .map_err(|e| format!("{e:#}"))
-    }
-    async fn stop(&self, member: &str) -> Result<(), String> {
-        self.change_running(member, false)
-            .await
-            .map_err(|e| format!("{e:#}"))
-    }
-    async fn ready(&self, member: &str) -> Result<(), String> {
-        while !self.healthy(member).await {
-            tokio::time::sleep(Duration::from_millis(30)).await;
         }
         Ok(())
     }

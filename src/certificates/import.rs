@@ -11,7 +11,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use wayframe_listeners::Tls;
 
-use super::{Identity, TlsConfig, cache_path, identity_path, lock_cache, now, write_json};
+use super::{
+    TlsConfig,
+    acme::{cache_path, identity_path, lock_cache},
+    identity::{self, Identity, now},
+    storage::write_json,
+};
 
 #[derive(Deserialize)]
 struct Resolver {
@@ -111,7 +116,7 @@ pub(crate) fn import_traefik(
         (b.end, b.start, &b_id.chain).cmp(&(a.end, a.start, &a_id.chain))
     });
     let names = if let Some(spec) = automatic {
-        let expected = super::automatic_names(spec);
+        let expected = identity::automatic_names(spec);
         let (_, identity) = candidates
             .into_iter()
             .find(|(candidate, _)| expected.iter().all(|name| candidate.names.contains(name)))
@@ -132,15 +137,15 @@ pub(crate) fn import_traefik(
             .into_iter()
             .map(|(_, identity)| identity)
             .collect();
-        let names = super::bundle_names(&identities)?;
-        super::prepare_bundle(&identities, None, default_sni)?;
+        let names = identity::bundle_names(&identities)?;
+        identity::prepare_bundle(&identities, None, default_sni)?;
         if let TlsConfig::Automatic {
             acme, default_sni, ..
         } = tls
         {
-            super::validate_default_sni(
+            identity::validate_default_sni(
                 &names,
-                &super::automatic_names(acme),
+                &identity::automatic_names(acme),
                 default_sni.as_deref(),
             )?;
         }
