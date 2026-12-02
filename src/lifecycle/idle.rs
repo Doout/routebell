@@ -22,7 +22,7 @@ impl Group {
             let action = {
                 let mut s = strong.state.lock().unwrap();
                 s.driver_waiting_for_drain = false;
-                if s.phase != Phase::Awake {
+                if s.retired || s.phase != Phase::Awake {
                     Action::Park
                 } else if s.active > 0 || s.waiters > 0 {
                     if let Some(log) = strong.log.get() {

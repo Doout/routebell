@@ -26,7 +26,10 @@ pub(crate) fn plan(base: &Config, project: &str, group: &str, rows: &[&Container
     );
     let qualified = format!("{project}.{group}");
     ensure!(
-        !base.groups.iter().any(|g| g.name == qualified),
+        !base
+            .groups
+            .iter()
+            .any(|g| g.name == qualified && (g.tracking || g.observe_only)),
         "group name is reserved by static configuration"
     );
     let mut aliases = BTreeMap::new();
@@ -45,63 +48,15 @@ pub(crate) fn plan(base: &Config, project: &str, group: &str, rows: &[&Container
             "missing or replicated Compose service"
         );
         let alias = format!("{project}.{service}");
-        ensure!(
-            !base
-                .groups
-                .iter()
-                .flat_map(|g| &g.members)
-                .any(|m| m.service == alias
-                    && (m
-                        .project
-                        .as_ref()
-                        .or(base.project.as_ref())
-                        .map(String::as_str)
-                        != Some(project)
-                        || m.compose_service.as_ref().unwrap_or(&m.service) != service)),
-            "service alias already configured"
-        );
-        let mut bound = None;
-        for g in &base.groups {
-            for m in &g.members {
-                if m.upstream.is_none()
-                    && m.project
-                        .as_ref()
-                        .or(base.project.as_ref())
-                        .map(String::as_str)
-                        == Some(project)
-                    && m.compose_service.as_ref().unwrap_or(&m.service) == service
-                {
-                    ensure!(
-                        g.compose_only
-                            && !g.tracking
-                            && !g.observe_only
-                            && !base.tcp_routes.iter().any(|r| r.service == m.service),
-                        "service already has an explicit lifecycle or TCP configuration"
-                    );
-                    let target = (
-                        m.network
-                            .as_ref()
-                            .or(base.network.as_ref())
-                            .context("missing network")?
-                            .clone(),
-                        m.port.context("missing port")?,
-                    );
-                    ensure!(
-                        bound.as_ref().is_none_or(|prev| prev == &target),
-                        "static routes use multiple backends"
-                    );
-                    bound = Some(target);
-                    replaced.insert(m.service.clone());
-                    for r in base.routes.iter().filter(|r| r.service == m.service) {
-                        routes.push(RouteDef {
-                            service: alias.clone(),
-                            group: qualified.clone(),
-                            ..r.clone()
-                        });
-                    }
-                }
-            }
-        }
+        let bound = static_backend(
+            base,
+            project,
+            service,
+            &alias,
+            &qualified,
+            &mut routes,
+            &mut replaced,
+        )?;
         if bound.is_none()
             && super::fields::boolean(row.labels.get("traefik.enable"), false, "traefik.enable")?
         {
@@ -215,4 +170,105 @@ pub(crate) fn plan(base: &Config, project: &str, group: &str, rows: &[&Container
         ids: pinned,
         replaced,
     })
+}
+
+fn static_backend(
+    base: &Config,
+    project: &str,
+    service: &str,
+    alias: &str,
+    qualified: &str,
+    routes: &mut Vec<RouteDef>,
+    replaced: &mut BTreeSet<String>,
+) -> Result<Option<(String, u16)>> {
+    ensure!(
+        !base
+            .groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .any(|m| m.service == alias
+                && (m
+                    .project
+                    .as_ref()
+                    .or(base.project.as_ref())
+                    .map(String::as_str)
+                    != Some(project)
+                    || m.compose_service.as_ref().unwrap_or(&m.service) != service)),
+        "service alias already configured"
+    );
+    let mut bound = None;
+    for g in &base.groups {
+        for m in &g.members {
+            if m.upstream.is_none()
+                && m.project
+                    .as_ref()
+                    .or(base.project.as_ref())
+                    .map(String::as_str)
+                    == Some(project)
+                && m.compose_service.as_ref().unwrap_or(&m.service) == service
+            {
+                ensure!(
+                    g.compose_only
+                        && !g.tracking
+                        && !g.observe_only
+                        && !base.tcp_routes.iter().any(|r| r.service == m.service),
+                    "service already has an explicit lifecycle or TCP configuration"
+                );
+                let target = (
+                    m.network
+                        .as_ref()
+                        .or(base.network.as_ref())
+                        .context("missing network")?
+                        .clone(),
+                    m.port.context("missing port")?,
+                );
+                ensure!(
+                    bound.as_ref().is_none_or(|prev| prev == &target),
+                    "static routes use multiple backends"
+                );
+                bound = Some(target);
+                replaced.insert(m.service.clone());
+                for r in base.routes.iter().filter(|r| r.service == m.service) {
+                    routes.push(RouteDef {
+                        service: alias.to_owned(),
+                        group: qualified.to_owned(),
+                        ..r.clone()
+                    });
+                }
+            }
+        }
+    }
+    Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopting_a_configured_route_keeps_its_middleware_and_backend() {
+        let mut base:Config=serde_json::from_value(json!({
+            "listen":"127.0.0.1:8080","admin_socket":"/tmp/a","state_dir":"/tmp/s","docker_discovery":true,
+            "project":"demo","network":"web",
+            "groups":[{"name":"demo.catalog","tracking":false,"compose_only":true,"idle_ms":100,
+            "wait_ms":1000,"max_waiters":1,"members":[{"service":"catalog","port":8123,"ready_path":"/"}]}],
+            "routes":[{"prefix":"/internal","group":"demo.catalog","service":"catalog","hosts":["catalog.test"],
+                "middlewares":[{"type":"add_prefix","prefix":"/private"}]}]
+        })).unwrap();
+        let row=serde_json::from_value(json!({"Id":"a".repeat(64),"State":"running","Labels":{
+            "com.docker.compose.project":"demo","com.docker.compose.service":"catalog","io.routebell.lifecycle.group":"catalog",
+            "io.routebell.lifecycle.ready-path":"/check","traefik.enable":"true","traefik.http.routers.web.rule":"Host(`alternate.test`)"
+        },"NetworkSettings":{"Networks":{"web":{"IPAddress":"172.19.0.8"}}}})).unwrap();
+        let p = plan(&base, "demo", "catalog", &[&row]).unwrap();
+        assert!(p.replaced.contains("catalog"));
+        let [r] = p.config.routes.as_slice() else {
+            panic!("expected original route")
+        };
+        assert_eq!(r.hosts, ["catalog.test"]);
+        assert_eq!(r.prefix, "/internal");
+        assert_eq!(r.middlewares.len(), 1);
+        assert_eq!(p.config.groups[0].members[0].port, Some(8123));
+        base.groups[0].tracking = true;
+        assert!(plan(&base, "demo", "catalog", &[&row]).is_err());
+    }
 }

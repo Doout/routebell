@@ -120,58 +120,21 @@ impl Inventory {
             })
             .collect();
         if self.seen.as_ref() != Some(&versions) || !self.draining.is_empty() {
-            let mut plans = BTreeMap::new();
-            for ((project, group), members) in grouped {
-                match plan(config, &project, &group, &members) {
-                    Ok(p) => {
-                        plans.insert((project, group), p);
-                    }
-                    Err(e) => eprintln!("discovery skipped {project}/{group}: {e}"),
-                }
-            }
-            let mut conflicts = BTreeSet::new();
-            for (key, p) in &plans {
-                if p.config.routes.iter().any(|r| {
-                    config
-                        .routes
-                        .iter()
-                        .any(|s| !p.replaced.contains(&s.service) && overlaps(s, r))
-                }) {
-                    conflicts.insert(key.clone());
-                }
-                for (other, q) in plans.range(..key.clone()) {
-                    if p.config.groups[0].name == q.config.groups[0].name
-                        || p.config
-                            .routes
-                            .iter()
-                            .any(|a| q.config.routes.iter().any(|b| overlaps(a, b)))
-                    {
-                        conflicts.extend([key.clone(), other.clone()]);
-                    }
-                }
-            }
-            for key in conflicts {
-                plans.remove(&key);
-                eprintln!(
-                    "discovery rejected conflicting routes or group name: {}/{}",
-                    key.0, key.1
-                );
-            }
+            let plans = plans(config, grouped);
             let mut changed = false;
             for key in self.entries.keys().cloned().collect::<Vec<_>>() {
                 if !plans.contains_key(&key) || versions[&key] != self.entries[&key].version {
                     let old = self.entries.remove(&key).unwrap();
                     old.docker.retire().await;
+                    for group in old.table.groups.values() {
+                        group.retire().await;
+                    }
                     self.draining.push(old);
                     changed = true;
                 }
             }
-            self.draining.retain(|e| {
-                e.table.groups.values().any(|g| {
-                    let s = g.snapshot();
-                    s.active != 0 || s.waiters != 0
-                })
-            });
+            self.draining
+                .retain(|e| e.table.groups.values().any(|g| g.has_activity()));
             let mut retry = false;
             for (key, p) in plans {
                 if self.entries.contains_key(&key) {
@@ -243,4 +206,48 @@ async fn stream(inventory: &mut Inventory, config: &Config, base: &Table, app: &
             _=tokio::time::sleep(Duration::from_secs(15))=>{}
         }
     }
+}
+
+fn plans(config: &Config, grouped: BTreeMap<Key, Vec<&Container>>) -> BTreeMap<Key, Plan> {
+    let mut plans = BTreeMap::new();
+    for ((project, group), members) in grouped {
+        match plan(config, &project, &group, &members) {
+            Ok(p) => {
+                plans.insert((project, group), p);
+            }
+            Err(e) => eprintln!("discovery skipped {project}/{group}: {e}"),
+        }
+    }
+    let mut conflicts = BTreeSet::new();
+    for (key, p) in &plans {
+        if p.config.routes.iter().any(|r| {
+            config
+                .routes
+                .iter()
+                .any(|s| !p.replaced.contains(&s.service) && overlaps(s, r))
+        }) {
+            conflicts.insert(key.clone());
+        }
+        for (other, q) in plans.range(..key.clone()) {
+            if p.config.groups[0].name == q.config.groups[0].name
+                || p.config.routes.iter().any(|a| {
+                    q.config.routes.iter().any(|b| {
+                        a.priority.unwrap_or(a.prefix.len() as i64)
+                            == b.priority.unwrap_or(b.prefix.len() as i64)
+                            && overlaps(a, b)
+                    })
+                })
+            {
+                conflicts.extend([key.clone(), other.clone()]);
+            }
+        }
+    }
+    for key in conflicts {
+        plans.remove(&key);
+        eprintln!(
+            "discovery rejected conflicting routes or group name: {}/{}",
+            key.0, key.1
+        );
+    }
+    plans
 }

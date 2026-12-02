@@ -11,7 +11,13 @@ impl Group {
         // between marker creation/removal and publishing operator intent in memory.
         tokio::spawn(async move {
             let _serial = group.intent_lock.lock().await;
-            let needs_write = group.state.lock().unwrap().maintenance != enabled;
+            let needs_write = {
+                let state = group.state.lock().unwrap();
+                if state.retired {
+                    return Err("discovered enrollment retired".into());
+                }
+                state.maintenance != enabled
+            };
             if needs_write {
                 let path = group.intent.clone();
                 tokio::task::spawn_blocking(move || write_intent(&path, enabled))
@@ -39,6 +45,9 @@ impl Group {
             loop {
                 {
                     let s = self.state.lock().unwrap();
+                    if s.retired {
+                        return Err("discovered enrollment retired".into());
+                    }
                     if !s.maintenance || s.phase == Phase::Asleep {
                         break;
                     }

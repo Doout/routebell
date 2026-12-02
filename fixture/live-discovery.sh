@@ -7,8 +7,10 @@ project="discover$$"
 export edge="${project}_edge"
 proxy="${project}-proxy"
 compose=(docker compose -p "$project" -f "$dir/compose.yaml")
+peer=(docker compose -p "${project}peer" -f "$dir/peer.yaml")
 cleanup() {
     if (( $? != 0 )); then docker logs --tail 60 "$proxy" >&2 || true; fi
+    "${peer[@]}" down -t 1 >/dev/null 2>&1 || true
     "${compose[@]}" down -t 1 >/dev/null 2>&1 || true
     docker rm -f "$proxy" >/dev/null 2>&1 || true
     docker network rm "$edge" >/dev/null 2>&1 || true
@@ -23,6 +25,7 @@ cat > "$dir/compose.yaml" <<'YAML'
 services:
   catalog:
     image: python:3.13-slim-bookworm
+    init: true
     entrypoint: [sh, -ec, 'echo discovered > /tmp/check; exec python3 -m http.server 8000 --directory /tmp']
     depends_on: [cache]
     labels:
@@ -35,9 +38,11 @@ services:
       traefik.http.services.catalog.loadbalancer.server.port: "8000"
   cache:
     image: python:3.13-slim-bookworm
+    init: true
     entrypoint: [python3, -m, http.server, "8001"]
     labels:
       io.routebell.lifecycle.group: app
+      fixture.role: cache
       io.routebell.lifecycle.port: "8001"
       io.routebell.lifecycle.member-idle-action: pause
       io.routebell.lifecycle.ready-path: /
@@ -52,6 +57,7 @@ YAML
 docker run -d --name "$proxy" --network "$edge" -p 127.0.0.1::8080 \
     --group-add "$(stat -c %g /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -v "$dir/config.json:/etc/routebell/config.json:ro" "$image" >/dev/null
+cp "$dir/compose.yaml" "$dir/original.yaml"
 start=$(docker inspect -f '{{.State.StartedAt}}' "$proxy")
 url="http://$(docker port "$proxy" 8080/tcp)/check"
 call() { curl -sS --max-time 10 -H "Host: $1" -o "$dir/body" -w '%{http_code}' "$url"; }
@@ -82,6 +88,15 @@ test "$(call catalog.test)" = 200
 test "$(cat "$dir/body")" = discovered
 test "$(state "$catalog")/$(state "$cache")" = running/running
 docker exec "$proxy" routebell status /etc/routebell/config.json | jq -e --arg g "$project.app" '.groups[$g].wakes >= 1'
+# Identical service and group names in a second project are independent.
+sed 's/catalog\.test/peer.test/' "$dir/compose.yaml" > "$dir/peer.yaml"
+wait_sleep
+"${peer[@]}" up -d
+wait_response peer.test 200
+test "$(state "$catalog")/$(state "$cache")" = exited/paused
+"${peer[@]}" down -t 1
+wait_response peer.test 404
+test "$(call catalog.test)" = 200
 # A new immutable ID carries the edited host rule and idle policy.
 sed -i 's/catalog\.test/replacement.test/;s/idle-action: stop/idle-action: pause/' "$dir/compose.yaml"
 "${compose[@]}" up -d
@@ -103,3 +118,12 @@ test "$(state "$("${compose[@]}" ps -aq cache)")" = running
 test "$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$other")" = "running $other_start"
 test "$(docker inspect -f '{{.State.StartedAt}}' "$proxy")" = "$start"
 printf '%s\n' 'Live discovery passed enrollment, hybrid sleep/wake, recreation and opt-out with one proxy process.'
+# A fresh process reconciles an already stopped project without needing a create event.
+docker stop "$proxy" >/dev/null
+cp "$dir/original.yaml" "$dir/compose.yaml"
+"${compose[@]}" up -d
+"${compose[@]}" stop -t 1
+docker start "$proxy" >/dev/null
+url="http://$(docker port "$proxy" 8080/tcp)/check"
+wait_response catalog.test 200
+test "$(cat "$dir/body")" = discovered
