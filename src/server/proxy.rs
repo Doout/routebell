@@ -138,9 +138,12 @@ async fn route_request(
         .map_or("", |h| h.host().strip_suffix('.').unwrap_or(h.host()));
     let Some(route) = ingress
         .app
+        .table
+        .load()
         .routes
         .iter()
         .find(|r| r.matches(req.uri().path(), hostname, entrypoint))
+        .cloned()
     else {
         return (StatusCode::NOT_FOUND, "no matching route").into_response();
     };
@@ -201,7 +204,7 @@ async fn route_request(
     };
     let mut response = within(
         deadline,
-        dispatch(&ingress.app, route, req, websocket, metrics),
+        dispatch(&ingress.app, &route, req, websocket, metrics),
     )
     .await
     .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT, "route deadline expired").into_response());

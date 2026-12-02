@@ -88,6 +88,8 @@ impl Docker {
     }
 
     pub(super) async fn change_running(&self, member: &str, run: bool) -> Result<bool> {
+        let enabled = self.lifecycle_enabled.read().await;
+        ensure!(*enabled, "discovered enrollment retired");
         let dest = self.destinations.get(member).context("unknown member")?;
         let discovery = dest
             .discovery

@@ -144,6 +144,7 @@ impl Wake {
 }
 
 struct State {
+    retired: bool,
     phase: Phase,
     maintenance: bool,
     ready: Vec<bool>,
@@ -341,6 +342,7 @@ impl Group {
             intent,
             intent_lock: Default::default(),
             state: Mutex::new(State {
+                retired: false,
                 phase: if maintenance || initially_running {
                     Phase::Awake
                 } else {
@@ -371,6 +373,19 @@ impl Group {
             group.driver.clone(),
         ));
         Ok(group)
+    }
+
+    /// Stop accepting work while in-flight forwards from this discovery generation drain.
+    pub(crate) async fn retire(&self) {
+        let _serial = self.intent_lock.lock().await;
+        self.state.lock().unwrap().retired = true;
+        self.changed.send_replace(());
+        self.driver.notify_one();
+    }
+
+    pub(crate) fn has_activity(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.active > 0 || state.waiters > 0
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -465,7 +480,7 @@ impl Group {
     /// A caller still doing its startup work must be able to contact a dependency.
     pub fn outbound_activity(self: &Arc<Self>) -> Result<ActivityGuard, AdmissionError> {
         let mut state = self.state.lock().unwrap();
-        if state.maintenance || matches!(state.phase, Phase::Stopping) {
+        if state.retired || state.maintenance || matches!(state.phase, Phase::Stopping) {
             return Err(AdmissionError::Maintenance);
         }
         state.active += 1;
@@ -518,7 +533,7 @@ impl Group {
         };
         {
             let mut s = self.state.lock().unwrap();
-            if s.maintenance {
+            if s.retired || s.maintenance {
                 return Err(AdmissionError::Maintenance);
             }
             if ready(&s) {
@@ -551,7 +566,7 @@ impl Group {
         loop {
             {
                 let mut s = self.state.lock().unwrap();
-                if s.maintenance {
+                if s.retired || s.maintenance {
                     return Err(AdmissionError::Maintenance);
                 }
                 if Instant::now() >= deadline {

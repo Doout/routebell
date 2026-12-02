@@ -1,5 +1,5 @@
 mod input;
-mod lifecycle;
+pub(super) mod lifecycle;
 mod snapshot;
 mod tls;
 

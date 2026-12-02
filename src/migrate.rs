@@ -2,6 +2,7 @@ mod compose;
 mod docker;
 mod fields;
 mod file;
+pub(crate) mod live;
 mod merge;
 mod middleware;
 mod routing;

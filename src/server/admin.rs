@@ -20,9 +20,11 @@ use tokio::net::{UnixListener, UnixStream};
 pub(super) async fn status(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     let reads = app.status_reads.fetch_add(1, Relaxed) + 1;
     let groups: BTreeMap<_, _> = app
+        .table
+        .load()
         .groups
         .iter()
-        .map(|(name, g)| (name, g.snapshot()))
+        .map(|(name, g)| (name.clone(), g.snapshot()))
         .collect();
     let writes: u64 = groups.values().map(|g| g.persistent_writes).sum();
     Json(json!({ "counters": {
@@ -39,7 +41,7 @@ pub(super) async fn wake(
     headers: axum::http::HeaderMap,
 ) -> Response {
     app.management_rpcs.fetch_add(1, Relaxed);
-    let Some(group) = app.groups.get(&name) else {
+    let Some(group) = app.table.load().groups.get(&name).cloned() else {
         return (StatusCode::NOT_FOUND, "unknown or untracked group").into_response();
     };
     let reason = match headers
@@ -74,7 +76,7 @@ pub(super) async fn manage(
         "resume" => false,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let Some(group) = app.groups.get(&name) else {
+    let Some(group) = app.table.load().groups.get(&name).cloned() else {
         return (StatusCode::NOT_FOUND, "unknown or untracked group").into_response();
     };
     match group.set_maintenance(enabled).await {

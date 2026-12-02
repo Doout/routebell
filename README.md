@@ -102,6 +102,25 @@ labels:
 | `observe-only` | Set to `true` to count hypothetical sleeps and wakes while leaving the group running. |
 | `stop-timeout-secs` | Grace period for Docker to stop the container. |
 
+### Live discovery
+
+Set `"docker_discovery": true` once in the Routebell server config and mount the Docker socket. The initial config may omit `groups` and `routes`. Put lifecycle labels and the usual Traefik HTTP routing labels on a service in any Compose project, then run `docker compose up -d`. For example:
+
+```yaml
+labels:
+  traefik.enable: "true"
+  traefik.http.routers.catalog.rule: "Host(`catalog.example.test`)"
+  traefik.http.services.catalog.loadbalancer.server.port: "8080"
+  io.routebell.lifecycle.group: "catalog"
+  io.routebell.lifecycle.idle-ms: "30000"
+  io.routebell.lifecycle.idle-action: "stop"
+  io.routebell.lifecycle.ready-path: "/health"
+```
+
+Routebell must be able to reach the backend network. Use `traefik.docker.network` to select one if the service joins several. HTTPS routes use the proxy's configured TLS listener and certificates. Group names in the status and wake APIs are `PROJECT.GROUP`. Members of the same group can use Compose dependencies, per-member actions and observe-only mode. Each member needs a single container. Give members without a route a lifecycle port.
+
+Discovery includes stopped containers, updates routes on recreation, and withdraws enrollment when you remove labels and recreate the services. Explicit lifecycle groups and TCP routes stay under their existing configuration. An untracked Compose HTTP route keeps its configured middleware when its service opts in. Route conflicts are reported in the proxy logs.
+
 To wake a stopped service by container name, see the [managed network driver and its labels](experimental/network/README.md#compose-configuration).
 
 See [lifecycle reports](docs/reports.md) for savings, wake reasons and observe-only results.
