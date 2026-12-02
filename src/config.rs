@@ -53,10 +53,20 @@ pub struct GroupDef {
     pub tracking: bool,
     #[serde(default)]
     pub compose_only: bool,
+    #[serde(default)]
+    pub idle_action: IdleAction,
     pub idle_ms: u64,
     pub wait_ms: u64,
     pub max_waiters: usize,
     pub members: Vec<Service>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleAction {
+    #[default]
+    Stop,
+    Pause,
 }
 
 #[derive(Clone, Deserialize)]
@@ -65,6 +75,7 @@ pub struct Service {
     pub service: String,
     pub port: Option<u16>,
     pub ready_path: Option<String>,
+    pub resume_ready_path: Option<String>,
     #[serde(default)]
     pub docker_health: bool,
     pub stop_timeout_secs: Option<u64>,
@@ -149,6 +160,12 @@ fn identifier(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn valid_probe_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && path.parse::<axum::http::uri::PathAndQuery>().is_ok()
 }
 
 impl Config {
@@ -266,6 +283,7 @@ impl Config {
                     ensure!(
                         m.port.is_none()
                             && m.ready_path.is_none()
+                            && m.resume_ready_path.is_none()
                             && !m.docker_health
                             && m.stop_timeout_secs.is_none()
                             && m.project.is_none()
@@ -313,16 +331,13 @@ impl Config {
                     }
                 }
                 let readiness_valid = match &m.ready_path {
-                    Some(path) => {
-                        !m.docker_health
-                            && path.starts_with('/')
-                            && !path.starts_with("//")
-                            && path.parse::<axum::http::uri::PathAndQuery>().is_ok()
-                    }
+                    Some(path) => !m.docker_health && valid_probe_path(path),
                     None => m.docker_health,
                 };
                 ensure!(
-                    m.port.is_some_and(|port| port > 0) && readiness_valid,
+                    m.port.is_some_and(|port| port > 0)
+                        && readiness_valid
+                        && m.resume_ready_path.as_deref().is_none_or(valid_probe_path),
                     "invalid readiness check for {}",
                     m.service
                 );

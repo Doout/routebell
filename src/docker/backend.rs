@@ -1,5 +1,5 @@
 use super::Docker;
-use crate::lifecycle::Backend;
+use crate::{config::IdleAction, lifecycle::Backend};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
@@ -34,17 +34,24 @@ impl Docker {
         let Some(addr) = instance.address else {
             return false;
         };
-        let healthy = if dest.spec.docker_health {
+        let healthy = if instance.resumed {
+            let path = dest
+                .spec
+                .resume_ready_path
+                .as_ref()
+                .or(dest.spec.ready_path.as_ref());
+            match path {
+                Some(path) => self.probe_http(addr, path).await,
+                // Docker may report an old health result until the next scheduled probe.
+                None => true,
+            }
+        } else if dest.spec.docker_health {
             let Some(id) = instance.docker_id.as_deref() else {
                 return false;
             };
             self.container_healthy(id).await.unwrap_or(false)
         } else if let Some(path) = &dest.spec.ready_path {
-            self.probes
-                .get(format!("http://{addr}{path}"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
+            self.probe_http(addr, path).await
         } else {
             false
         };
@@ -54,6 +61,14 @@ impl Docker {
                 .load()
                 .as_ref()
                 .is_some_and(|now| Arc::ptr_eq(now, &instance))
+    }
+
+    async fn probe_http(&self, addr: std::net::SocketAddr, path: &str) -> bool {
+        self.probes
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
     }
 
     async fn container_healthy(&self, id: &str) -> Result<bool> {
@@ -85,28 +100,39 @@ impl Docker {
             ensure!(!run, "missing or ambiguous enrolled service {member}");
             return Ok(());
         };
-        if instance.running == run {
-            return Ok(());
-        }
         let id = instance
             .docker_id
             .as_deref()
             .context("instance has no Docker ID")?;
-        let (action, timeout) = if run {
-            ("start".into(), 10)
-        } else {
-            let grace = dest.spec.stop_timeout_secs.unwrap_or(2);
-            (format!("stop?t={grace}"), grace + 8)
-        };
+        match (run, discovery.idle_action) {
+            (true, _) if instance.paused => self.transition(id, "unpause", 10).await?,
+            (true, _) if !instance.running => self.transition(id, "start", 10).await?,
+            (false, IdleAction::Pause) if instance.running => {
+                self.transition(id, "pause", 10).await?;
+            }
+            (false, IdleAction::Stop) if instance.running || instance.paused => {
+                if instance.paused {
+                    self.transition(id, "unpause", 10).await?;
+                }
+                let grace = dest.spec.stop_timeout_secs.unwrap_or(2);
+                self.transition(id, &format!("stop?t={grace}"), grace + 8)
+                    .await?;
+            }
+            _ => return Ok(()),
+        }
+        self.refresh_project(&discovery.project).await?;
+        Ok(())
+    }
+
+    async fn transition(&self, id: &str, action: &str, timeout_secs: u64) -> Result<()> {
         let response = self
             .request(Method::POST, &format!("/containers/{id}/{action}"))
-            .timeout(Duration::from_secs(timeout))
+            .timeout(Duration::from_secs(timeout_secs))
             .send()
             .await?;
         if response.status() != StatusCode::NOT_MODIFIED {
             response.error_for_status()?;
         }
-        self.refresh_project(&discovery.project).await?;
         Ok(())
     }
 }

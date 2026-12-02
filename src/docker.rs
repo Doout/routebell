@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use wayframe_http::forward::Origin;
 
 use crate::{
-    config::{Config, Service},
+    config::{Config, IdleAction, Service},
     lifecycle::Group,
 };
 
@@ -57,6 +57,8 @@ pub struct Instance {
     address: Option<SocketAddr>,
     pub origin: Option<Origin>,
     running: bool,
+    paused: bool,
+    resumed: bool,
 }
 
 /// The warm path reads only this published snapshot.
@@ -75,6 +77,7 @@ struct Discovery {
     port: u16,
     compose_only: bool,
     tracked: bool,
+    idle_action: IdleAction,
 }
 
 pub struct Docker {
@@ -103,6 +106,8 @@ impl Docker {
                             address: None,
                             origin: Some(origin),
                             running: true,
+                            paused: false,
+                            resumed: false,
                         })),
                     )
                 } else {
@@ -129,6 +134,7 @@ impl Docker {
                             port: member.port.context("Docker backend requires a port")?,
                             compose_only: group.compose_only,
                             tracked: config.tracking && group.tracking,
+                            idle_action: group.idle_action,
                         }),
                         None,
                     )
@@ -235,6 +241,7 @@ impl Docker {
             });
             let candidate = matches.next();
             let unique = matches.next().is_none();
+            let old = dest.instance.load();
             let next = candidate
                 .filter(|_| unique)
                 .map(|row| -> Result<Instance> {
@@ -243,6 +250,7 @@ impl Docker {
                         "invalid Docker ID"
                     );
                     let running = row.state == "running";
+                    let paused = row.state == "paused";
                     let address = row
                         .network_settings
                         .networks
@@ -250,18 +258,27 @@ impl Docker {
                         .and_then(|net| net.ip.parse::<IpAddr>().or_else(|_| net.ipv6.parse()).ok())
                         .filter(|_| running)
                         .map(|ip| SocketAddr::new(ip, discovery.port));
+                    let resumed = running
+                        && old.as_ref().is_some_and(|previous| {
+                            previous.docker_id.as_ref() == Some(&row.id)
+                                && (previous.paused || previous.resumed)
+                        });
                     Ok(Instance {
                         docker_id: Some(row.id.clone()),
                         origin: address.map(|a| format!("http://{a}").parse()).transpose()?,
                         address,
                         running,
+                        paused,
+                        resumed,
                     })
                 })
                 .transpose()?;
-            let old = dest.instance.load();
             let unchanged = match (old.as_ref(), next.as_ref()) {
                 (Some(a), Some(b)) => {
-                    a.docker_id == b.docker_id && a.address == b.address && a.running == b.running
+                    a.docker_id == b.docker_id
+                        && a.address == b.address
+                        && a.running == b.running
+                        && a.paused == b.paused
                 }
                 (None, None) => true,
                 _ => false,
@@ -444,5 +461,26 @@ mod tests {
         row.labels.insert(GROUP_LABEL.into(), "other".into());
         docker.publish_project("a", &[row]).unwrap();
         assert!(docker.destinations["web"].instance.load().is_none());
+    }
+    #[test]
+    fn unpause_resumes_the_existing_instance_and_a_restart_requires_cold_readiness() {
+        let config = config(json!([
+            {"service":"web","project":"a","network":"blue","port":8000,"docker_health":true}
+        ]));
+        let docker = Docker::new(&config).unwrap();
+        for (state, address, resumed) in [
+            ("running", true, false),
+            ("paused", false, false),
+            ("running", true, true),
+            ("exited", false, false),
+            ("running", true, false),
+        ] {
+            let mut row = container("a", false);
+            row.state = state.into();
+            docker.publish_project("a", &[row]).unwrap();
+            let instance = docker.destinations["web"].instance.load_full().unwrap();
+            assert_eq!(instance.origin.is_some(), address, "{state}");
+            assert_eq!(instance.resumed, resumed, "{state}");
+        }
     }
 }
