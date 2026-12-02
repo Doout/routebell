@@ -39,7 +39,10 @@ pub(super) async fn bind(routes: Vec<TcpRoute>, docker: &Docker) -> Result<Vec<L
         let peers = docker
             .destinations
             .values()
-            .filter(|d| d.network() == destination.network() && d.group.get().is_some())
+            .filter(|d| {
+                d.network() == destination.network()
+                    && (d.group.get().is_some() || d.observer.get().is_some())
+            })
             .cloned()
             .collect();
         bound.push(Listener {
@@ -68,13 +71,14 @@ pub(super) async fn serve(bound: Vec<Listener>) -> Result<()> {
                     result = listener.accept(), if clients.len() < 4096 => {
                         let (client, peer) = result?;
                         let source = peers.iter().find(|d| d.instance.load().as_ref().and_then(|i| i.address).is_some_and(|a| a.ip() == peer.ip()))
-                            .and_then(|d| d.group.get()?.upgrade());
+                            .cloned();
                         let dest = dest.clone();
                         clients.spawn(async move {
-                            let _source_guard = match source.map(|g| g.outbound_activity()).transpose() {
+                            let _source_guard = match source.as_ref().and_then(|d| d.group.get()?.upgrade()).map(|g| g.outbound_activity()).transpose() {
                                 Ok(guard) => guard,
                                 Err(_) => return,
                             };
+                            let _outbound = source.as_ref().and_then(|d| d.observer.get()).map(|o|o.activity("outbound_tcp"));
                             if let Err(e) = forward(client, &dest).await {
                                 eprintln!("TCP route {}: {e:#}", dest.spec.service);
                             }
@@ -96,11 +100,12 @@ pub(super) async fn serve(bound: Vec<Listener>) -> Result<()> {
 async fn forward(mut client: TcpStream, dest: &Destination) -> Result<()> {
     let pin = || dest.instance.load_full().and_then(|i| i.address);
     let (_guard, origin) = if let Some(group) = dest.group.get().and_then(|g| g.upgrade()) {
-        let (guard, origin) = group.admit_with(&dest.spec.service, pin).await?;
+        let (guard, origin) = group.admit_with(&dest.spec.service, "tcp", pin).await?;
         (Some(guard), origin)
     } else {
         (None, pin())
     };
+    let _observation = dest.observer.get().map(|o| o.activity("tcp"));
     let mut upstream = tokio::time::timeout(
         Duration::from_secs(5),
         TcpStream::connect(origin.context("backend unavailable")?),

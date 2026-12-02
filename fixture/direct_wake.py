@@ -72,6 +72,31 @@ def main(image):
             wait(True)
             compose("stop", "watcher")
             wait(False)
+
+            # The same enrolled backend must remain running even with direct labels present.
+            config["groups"][0]["observe_only"] = True
+            (root / "config.json").write_text(json.dumps(config))
+            compose("start", "watcher")
+            def observation_actions():
+                rows = compose("logs", "--no-log-prefix", "watcher").splitlines()
+                return [r["action"] for r in (json.loads(row) for row in rows if row.startswith("{"))
+                        if r.get("event") == "lifecycle" and r["group"] == "test"]
+
+            until = time.monotonic() + 10
+            while "would_sleep" not in observation_actions():
+                if time.monotonic() >= until:
+                    raise RuntimeError("Expected observe-only idle transition")
+                time.sleep(.2)
+            cid = compose("ps", "-q", "catalog")
+            def backend_state():
+                return subprocess.check_output(["docker", "inspect", "-f",
+                    "{{.State.Status}} {{.State.StartedAt}}", cid], text=True).strip()
+            before = backend_state()
+            assert before.startswith("running "), before
+            compose("exec", "-T", "client", "python3", "-c", script, "http://watcher:8080/LICENSE")
+            assert backend_state() == before
+            assert observation_actions().count("would_wake") == 1
+            print("Observe-only recorded sleep and wake while the backend stayed running")
         except Exception:
             print(compose("logs", "--tail", "40", "watcher"))
             raise

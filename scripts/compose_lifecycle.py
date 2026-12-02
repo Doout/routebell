@@ -44,7 +44,7 @@ def apply_groups(config, specs, records):
                 service_names.add(alias)
 
         for name, (service, labels) in enrolled.items():
-            unknown = labels.keys() - {"group", "idle-ms", "wait-ms", "stop-timeout-secs", "port", "idle-action", "member-idle-action", "ready-path", "resume-ready-path"}
+            unknown = labels.keys() - {"group", "observe-only", "idle-ms", "wait-ms", "stop-timeout-secs", "port", "idle-action", "member-idle-action", "ready-path", "resume-ready-path"}
             if unknown or not labels.get("group"):
                 raise ValueError(f"{project}/{name} has invalid Routebell lifecycle labels")
             group_name = labels["group"]
@@ -58,6 +58,10 @@ def apply_groups(config, specs, records):
                     value = int(labels[label])
                     if group.setdefault(field, value) != value:
                         raise ValueError(f"conflicting {label} labels for {group_name}")
+            if "observe-only" in labels:
+                mode = labels["observe-only"].lower()
+                if mode not in {"true", "false"} or group.setdefault("observe_only", mode == "true") != (mode == "true"):
+                    raise ValueError(f"invalid or conflicting observe-only labels for {group_name}")
             if "idle-action" in labels:
                 action = labels["idle-action"]
                 if action not in {"pause", "stop"} or group.setdefault("idle_action", action) != action:

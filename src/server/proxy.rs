@@ -234,7 +234,14 @@ async fn dispatch(
         m.wake_role = "pending";
     }
     let (guard, instance) = match &route.group {
-        Some(group) => match group.admit_with(&route.dest.spec.service, pin).await {
+        Some(group) => match group
+            .admit_with(
+                &route.dest.spec.service,
+                if websocket { "websocket" } else { "http" },
+                pin,
+            )
+            .await
+        {
             Ok((guard, instance)) => (Some(guard), instance),
             Err(e) => {
                 return (
@@ -261,14 +268,22 @@ async fn dispatch(
             .into_response();
     };
     app.forwarded.fetch_add(1, Relaxed);
+    let observation = route
+        .dest
+        .observer
+        .get()
+        .map(|o| o.activity(if websocket { "websocket" } else { "http" }));
     let exchange = async {
         if websocket {
-            return app.forwarder.forward_websocket(origin, req, guard).await;
+            return app
+                .forwarder
+                .forward_websocket(origin, req, (guard, observation))
+                .await;
         }
         let response = app.forwarder.forward(origin, req).await?;
-        Ok(match guard {
-            Some(guard) => hold_response(response, guard),
-            None => response,
+        Ok(match (guard, observation) {
+            (None, None) => response,
+            guards => hold_response(response, guards),
         })
     };
     let start = metrics.as_ref().map(|_| Instant::now());

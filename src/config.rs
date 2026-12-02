@@ -66,6 +66,8 @@ pub struct GroupDef {
     #[serde(default)]
     pub compose_only: bool,
     #[serde(default)]
+    pub observe_only: bool,
+    #[serde(default)]
     pub idle_action: IdleAction,
     pub idle_ms: u64,
     pub wait_ms: u64,

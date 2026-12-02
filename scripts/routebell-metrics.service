@@ -3,7 +3,7 @@ Description=Local Routebell metrics API
 After=systemd-journald.service
 
 [Service]
-ExecStart=/usr/bin/python3 /usr/local/lib/routebell/metrics_api.py
+ExecStart=/usr/local/lib/routebell/routebell metrics-api
 DynamicUser=yes
 SupplementaryGroups=systemd-journal
 NoNewPrivileges=yes

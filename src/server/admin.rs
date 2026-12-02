@@ -36,12 +36,23 @@ pub(super) async fn status(State(app): State<Arc<App>>) -> Json<serde_json::Valu
 pub(super) async fn wake(
     State(app): State<Arc<App>>,
     AxumPath(name): AxumPath<String>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     app.management_rpcs.fetch_add(1, Relaxed);
     let Some(group) = app.groups.get(&name) else {
         return (StatusCode::NOT_FOUND, "unknown or untracked group").into_response();
     };
-    match group.wake_all().await {
+    let reason = match headers
+        .get("x-routebell-reason")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("schedule") => "schedule",
+        Some("playback") => "playback",
+        Some("background_job") => "background_job",
+        Some("activity_probe") => "activity_probe",
+        _ => "api",
+    };
+    match group.wake_for(reason).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(error) => {
             let code = match error {
