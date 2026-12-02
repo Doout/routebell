@@ -1,0 +1,21 @@
+{
+  "listen": "0.0.0.0:8080",
+  "admin_socket": "/tmp/routebell.sock",
+  "state_dir": "/tmp/routebell",
+  "groups": [{
+    "name": "catalog",
+    "tracking": false,
+    "compose_only": true,
+    "idle_ms": 300000,
+    "wait_ms": 30000,
+    "max_waiters": 64,
+    "members": [{
+      "service": "catalog",
+      "project": "routebell-demo",
+      "network": "routebell-demo_default",
+      "port": 80,
+      "ready_path": "/"
+    }]
+  }],
+  "routes": [{"prefix": "/", "group": "catalog", "service": "catalog"}]
+}
