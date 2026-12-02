@@ -21,7 +21,7 @@ COPY --from=build /src/target/release/routebell /usr/local/bin/routebell
 RUN setcap cap_net_bind_service=ep /usr/local/bin/routebell
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
-COPY scripts/compose_lifecycle.py scripts/docker_candidate.py /usr/local/lib/routebell/
+COPY scripts/compose_lifecycle.py scripts/docker_candidate.py scripts/metrics_api.py /usr/local/lib/routebell/
 COPY LICENSE NOTICE /usr/share/doc/routebell/
 ENV PYTHONDONTWRITEBYTECODE=1
 USER 65532:65532
