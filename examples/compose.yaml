@@ -1,0 +1,22 @@
+name: routebell-demo
+services:
+  routebell:
+    image: ghcr.io/doout/routebell:sha-d0eb434565db584c3f3465d743ae21a545bbf42f
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      ROUTEBELL_HOST_PROC: /host/proc
+      ROUTEBELL_DIRECT_PROJECT: routebell-demo
+    group_add:
+      - "${DOCKER_GID:?Set DOCKER_GID to the Docker socket group ID}"
+    volumes:
+      - ./routebell.json:/etc/routebell/config.json:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /proc:/host/proc:ro
+
+  catalog:
+    image: nginx:alpine
+    labels:
+      io.routebell.direct.port: "80"
+      io.routebell.direct.idle-ms: "30000"
