@@ -72,6 +72,8 @@ jobs:
           sh fixture/docker-migration.sh "$IMAGE"
       - name: Direct wake and metrics end-to-end test
         run: python3 fixture/direct_wake.py "$IMAGE"
+      - name: Live discovery end-to-end test
+        run: bash fixture/live-discovery.sh "$IMAGE"
       - name: Managed network end-to-end test
         run: experimental/network/test-in-docker.sh "$IMAGE"
       - name: Publish to GitHub Container Registry

@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
@@ -32,24 +32,28 @@ pub struct Config {
     pub state_dir: PathBuf,
     #[serde(default = "docker_socket")]
     pub docker_socket: PathBuf,
+    #[serde(default)]
+    pub docker_discovery: bool,
     pub project: Option<String>,
     pub network: Option<String>,
     #[serde(default = "yes")]
     pub tracking: bool,
+    #[serde(default)]
     pub groups: Vec<GroupDef>,
+    #[serde(default)]
     pub routes: Vec<RouteDef>,
     #[serde(default)]
     pub tcp_routes: Vec<TcpRoute>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TcpRoute {
     pub listen: SocketAddr,
     pub service: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpsRedirect {
     pub port: Option<u16>,
@@ -57,7 +61,7 @@ pub struct HttpsRedirect {
     pub permanent: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupDef {
     pub name: String,
@@ -141,7 +145,7 @@ pub(crate) fn valid_host(host: &str) -> bool {
         })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteDef {
     pub prefix: String,
@@ -453,7 +457,7 @@ impl Config {
             );
         }
         ensure!(
-            !self.routes.is_empty() || !self.tcp_routes.is_empty(),
+            self.docker_discovery || !self.routes.is_empty() || !self.tcp_routes.is_empty(),
             "at least one route is required"
         );
         Ok(())

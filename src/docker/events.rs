@@ -28,6 +28,33 @@ impl Docker {
         .error_for_status()?)
     }
 
+    pub(crate) async fn discovery_events(&self) -> Result<reqwest::Response> {
+        let filters =
+            serde_json::json!({"type":["container"],"label":["io.routebell.lifecycle.group"],
+            "event":["create","start","die","destroy","rename","pause","unpause"]})
+            .to_string();
+        Ok(tokio::time::timeout(
+            Duration::from_secs(5),
+            self.request(Method::GET, "/events")
+                .query(&[("filters", filters)])
+                .send(),
+        )
+        .await??
+        .error_for_status()?)
+    }
+
+    pub(crate) async fn labeled_containers(&self) -> Result<Vec<super::Container>> {
+        let filters = serde_json::json!({"label":["io.routebell.lifecycle.group"]}).to_string();
+        Ok(self
+            .request(Method::GET, "/containers/json")
+            .query(&[("all", "1"), ("filters", &filters)])
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
     pub async fn watch(self: Arc<Self>, project: String, mut events: reqwest::Response) {
         loop {
             // Any nonempty chunk indicates a selected lifecycle event. Refreshing the whole

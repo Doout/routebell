@@ -48,7 +48,11 @@ pub(super) async fn load(bin: &str, files: &[&str]) -> Result<Specs> {
     Ok(specs)
 }
 
-fn policy(group: &mut Value, member: &mut Value, labels: &Labels) -> Result<()> {
+pub(in crate::migrate) fn policy(
+    group: &mut Value,
+    member: &mut Value,
+    labels: &Labels,
+) -> Result<()> {
     for (label, value) in labels {
         let (field, setting) = match label.as_str() {
             "group" | "port" => continue,

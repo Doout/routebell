@@ -34,9 +34,9 @@ const SERVICE_LABEL: &str = "com.docker.compose.service";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Container {
-    id: String,
-    labels: HashMap<String, String>,
+pub(crate) struct Container {
+    pub(crate) id: String,
+    pub(crate) labels: HashMap<String, String>,
     state: String,
     network_settings: NetworkSettings,
     #[serde(default)]
@@ -63,6 +63,13 @@ struct Network {
     ipv6: String,
 }
 
+impl Container {
+    pub(crate) fn networks(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.network_settings.networks.keys().cloned().collect();
+        names.sort();
+        names
+    }
+}
 pub struct Instance {
     docker_id: Option<String>,
     pub(crate) address: Option<SocketAddr>,
@@ -103,7 +110,9 @@ pub struct Docker {
     projects: BTreeSet<String>,
     pub destinations: BTreeMap<String, Arc<Destination>>,
     pub calls: AtomicU64,
-    refresh_lock: Mutex<()>,
+    refresh_lock: Mutex<tokio::time::Instant>,
+    pub(super) generation: Option<BTreeMap<String, String>>,
+    lifecycle_enabled: tokio::sync::RwLock<bool>,
 }
 
 impl Destination {
@@ -187,7 +196,7 @@ impl Docker {
                 "ROUTEBELL_HOST_PROC must point to the Docker host's procfs"
             );
         }
-        let engine = (!projects.is_empty() || direct_proc.is_some())
+        let engine = (!projects.is_empty() || direct_proc.is_some() || config.docker_discovery)
             .then(|| {
                 Client::builder()
                     .no_proxy()
@@ -208,7 +217,9 @@ impl Docker {
                 .build()?,
             destinations,
             calls: AtomicU64::new(0),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(tokio::time::Instant::now()),
+            generation: None,
+            lifecycle_enabled: tokio::sync::RwLock::new(true),
             projects,
         })
     }
@@ -221,6 +232,9 @@ impl Docker {
             .request(method, format!("{API}{path}"))
     }
 
+    pub(crate) async fn retire(&self) {
+        *self.lifecycle_enabled.write().await = false;
+    }
     pub async fn refresh(&self) -> Result<()> {
         for project in &self.projects {
             self.refresh_project(project).await?;
@@ -229,7 +243,8 @@ impl Docker {
     }
 
     async fn refresh_project(&self, project: &str) -> Result<()> {
-        let _lock = self.refresh_lock.lock().await;
+        let mut last = self.refresh_lock.lock().await;
+        let started = tokio::time::Instant::now();
         // Docker combines label filters with AND. Match either group label after listing.
         let filters =
             serde_json::json!({"label":[format!("{PROJECT_LABEL}={project}")]}).to_string();
@@ -242,7 +257,23 @@ impl Docker {
             .error_for_status()?
             .json()
             .await?;
-        self.publish_project(project, &rows)
+        self.publish_project(project, &rows)?;
+        *last = started;
+        Ok(())
+    }
+
+    pub(crate) async fn publish_listing(
+        &self,
+        project: &str,
+        at: tokio::time::Instant,
+        rows: &[Container],
+    ) -> Result<()> {
+        let mut last = self.refresh_lock.lock().await;
+        if at >= *last {
+            self.publish_project(project, rows)?;
+            *last = at;
+        }
+        Ok(())
     }
 
     fn publish_project(&self, project: &str, rows: &[Container]) -> Result<()> {
@@ -281,7 +312,13 @@ impl Docker {
             let unique = matches.next().is_none();
             let old = dest.instance.load();
             let next = candidate
-                .filter(|_| unique)
+                .filter(|row| {
+                    unique
+                        && self
+                            .generation
+                            .as_ref()
+                            .is_none_or(|ids| ids.get(name) == Some(&row.id))
+                })
                 .map(|row| -> Result<Instance> {
                     ensure!(
                         row.id.len() == 64 && row.id.bytes().all(|b| b.is_ascii_hexdigit()),

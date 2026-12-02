@@ -1,4 +1,5 @@
 mod admin;
+mod discovery;
 mod proxy;
 mod tcp;
 use crate::{
@@ -50,6 +51,12 @@ impl Route {
     }
 }
 
+#[derive(Default, Clone)]
+struct Table {
+    routes: Vec<Arc<Route>>,
+    groups: BTreeMap<String, Arc<Group>>,
+}
+
 struct App {
     normalize_paths: bool,
     http_redirect: Option<middleware::MiddlewareChain>,
@@ -58,8 +65,7 @@ struct App {
     raw_access_log: bool,
     request_metrics: bool,
     docker: Arc<Docker>,
-    routes: Vec<Route>,
-    groups: BTreeMap<String, Arc<Group>>,
+    table: arc_swap::ArcSwap<Table>,
     forwarder: Forwarder,
     forwarded: AtomicU64,
     management_rpcs: AtomicU64,
@@ -105,138 +111,18 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         .await
         .context("discover enrolled containers")?;
     let has_observers = config.groups.iter().any(|g| g.observe_only);
-    let access_log = (config.request_metrics || config.access_log || has_observers)
-        .then(ingress::AccessLog::new)
-        .transpose()?
-        .map(Arc::new);
-    let mut observers = Vec::new();
-    let mut groups = BTreeMap::new();
-    for g in &config.groups {
-        if g.observe_only {
-            let obs = crate::lifecycle::observe::Observer::new(
-                g.name.clone(),
-                Duration::from_millis(g.idle_ms),
-                g.members.iter().all(|m| {
-                    docker.destinations[&m.service]
-                        .instance
-                        .load()
-                        .as_ref()
-                        .is_some_and(|i| i.origin.is_some() && !i.paused)
-                }),
-                access_log.clone().unwrap(),
-            );
-            for m in &g.members {
-                assert!(
-                    docker.destinations[&m.service]
-                        .observer
-                        .set(obs.clone())
-                        .is_ok()
-                );
-            }
-            observers.push(obs);
-        }
-        if g.observe_only || !config.tracking || !g.tracking {
-            ensure!(
-                !config
-                    .state_dir
-                    .join(format!("{}.maintenance", g.name))
-                    .try_exists()?,
-                "resume {} with tracking enabled before switching it to always-on",
-                g.name
-            );
-            continue;
-        }
-        let healthy = join_all(
-            g.members
-                .iter()
-                .map(|m| async { docker.healthy(&m.service).await.then(|| m.service.clone()) }),
-        )
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-        let members = g
-            .members
-            .iter()
-            .map(|m| Member {
-                project: m
-                    .project
-                    .as_ref()
-                    .or(config.project.as_ref())
-                    .expect("validated Docker project")
-                    .clone(),
-                compose_service: m.compose_service.as_ref().unwrap_or(&m.service).clone(),
-                name: m.service.clone(),
-                dependencies: m.depends_on.clone(),
-            })
-            .collect();
-        let group = Group::new(
-            g.name.clone(),
-            members,
-            docker.clone(),
-            Policy {
-                idle: Duration::from_millis(g.idle_ms),
-                wait: Duration::from_millis(g.wait_ms),
-                max_waiters: g.max_waiters,
-            },
-            &config.state_dir,
-            healthy,
-        )
-        .map_err(|e| anyhow!(e))?;
-        if config.request_metrics {
-            let _ = group.log.set(access_log.clone().unwrap());
-        }
-        for member in &g.members {
-            let dest = &docker.destinations[&member.service];
-            dest.group
-                .set(Arc::downgrade(&group))
-                .expect("unique service");
-            if dest
-                .instance
-                .load()
-                .as_ref()
-                .is_some_and(|i| i.origin.is_some())
-            {
-                group.external_start();
-            }
-        }
-        groups.insert(g.name.clone(), group);
-    }
+    let access_log =
+        (config.request_metrics || config.access_log || has_observers || config.docker_discovery)
+            .then(ingress::AccessLog::new)
+            .transpose()?
+            .map(Arc::new);
+    let (base, observers) = enroll(&config, &docker, access_log.as_ref()).await?;
+    let live_config = config.docker_discovery.then(|| config.clone());
     docker
         .refresh()
         .await
         .context("reconcile startup discovery")?;
     let (tls, renewal) = certificates::prepare(config.tls, &config.state_dir).await?;
-    let mut routes: Vec<_> = config
-        .routes
-        .into_iter()
-        .map(|r| {
-            let g = config
-                .groups
-                .iter()
-                .find(|g| g.name == r.group)
-                .expect("validated group");
-            Ok::<_, anyhow::Error>(Route {
-                traffic: Arc::new(ingress::Traffic::new(&r.service)),
-                priority: r.priority.unwrap_or(r.prefix.len() as i64),
-                hosts: r.hosts,
-                path_match: r.path_match,
-                entrypoint: r.entrypoint,
-                middlewares: middleware::MiddlewareChain::compile(&r.middlewares)?,
-                forwarded_headers: r.forwarded_headers,
-                pass_host_header: r.pass_host_header,
-                prefix: r.prefix,
-                strip: r.strip_prefix,
-                dest: docker.destinations[&r.service].clone(),
-                group: groups.get(&r.group).cloned(),
-                deadline: match config.route_timeout_ms {
-                    Some(0) => None,
-                    n => Some(Duration::from_millis(n.unwrap_or(g.wait_ms))),
-                },
-            })
-        })
-        .collect::<Result<_>>()?;
-    routes.sort_by_key(|r| std::cmp::Reverse(r.priority));
     let app = Arc::new(App {
         normalize_paths: config.normalize_paths,
         read_timeout: config.request_read_timeout_ms.map(Duration::from_millis),
@@ -257,12 +143,12 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
             .transpose()?,
         forwarder: Forwarder::new(HeaderPolicy::Proxy)?,
         docker: docker.clone(),
-        groups,
-        routes,
+        table: arc_swap::ArcSwap::from_pointee(base.clone()),
         forwarded: 0.into(),
         management_rpcs: 0.into(),
         status_reads: 0.into(),
     });
+    let discovery = live_config.map(|cfg| tokio::spawn(discovery::watch(cfg, base, app.clone())));
     let observation_timer = has_observers.then(|| {
         tokio::spawn(async move {
             loop {
@@ -287,7 +173,7 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 let now = tokio::time::Instant::now();
-                for route in &app.routes {
+                for route in &app.table.load().routes {
                     let (input, output) = route.traffic.take();
                     if input != 0 || output != 0 {
                         app.access_log
@@ -361,6 +247,9 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         },
         serve_unix(admin, control, Limits::default(), shutdown())
     );
+    if let Some(task) = discovery {
+        task.abort();
+    }
     if let Some(task) = savings {
         task.abort();
     }
@@ -379,4 +268,149 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
     }
     result?;
     Ok(())
+}
+fn routes(
+    config: &Config,
+    docker: &Docker,
+    groups: &BTreeMap<String, Arc<Group>>,
+) -> Result<Vec<Arc<Route>>> {
+    let mut routes: Vec<_> = config
+        .routes
+        .iter()
+        .cloned()
+        .map(|r| {
+            let g = config
+                .groups
+                .iter()
+                .find(|g| g.name == r.group)
+                .expect("validated group");
+            Ok::<_, anyhow::Error>(Arc::new(Route {
+                traffic: Arc::new(ingress::Traffic::new(&r.service)),
+                priority: r.priority.unwrap_or(r.prefix.len() as i64),
+                hosts: r.hosts,
+                path_match: r.path_match,
+                entrypoint: r.entrypoint,
+                middlewares: middleware::MiddlewareChain::compile(&r.middlewares)?,
+                forwarded_headers: r.forwarded_headers,
+                pass_host_header: r.pass_host_header,
+                prefix: r.prefix,
+                strip: r.strip_prefix,
+                dest: docker.destinations[&r.service].clone(),
+                group: groups.get(&r.group).cloned(),
+                deadline: match config.route_timeout_ms {
+                    Some(0) => None,
+                    n => Some(Duration::from_millis(n.unwrap_or(g.wait_ms))),
+                },
+            }))
+        })
+        .collect::<Result<_>>()?;
+    routes.sort_by_key(|r| std::cmp::Reverse(r.priority));
+    Ok(routes)
+}
+
+async fn enroll(
+    config: &Config,
+    docker: &Arc<Docker>,
+    access_log: Option<&Arc<ingress::AccessLog>>,
+) -> Result<(Table, Vec<Arc<crate::lifecycle::observe::Observer>>)> {
+    let mut observers = Vec::new();
+    let mut groups = BTreeMap::new();
+    for g in &config.groups {
+        if g.observe_only {
+            let obs = crate::lifecycle::observe::Observer::new(
+                g.name.clone(),
+                Duration::from_millis(g.idle_ms),
+                g.members.iter().all(|m| {
+                    docker.destinations[&m.service]
+                        .instance
+                        .load()
+                        .as_ref()
+                        .is_some_and(|i| i.origin.is_some() && !i.paused)
+                }),
+                access_log.cloned().unwrap(),
+            );
+            for m in &g.members {
+                assert!(
+                    docker.destinations[&m.service]
+                        .observer
+                        .set(obs.clone())
+                        .is_ok()
+                );
+            }
+            observers.push(obs);
+        }
+        if g.observe_only || !config.tracking || !g.tracking {
+            ensure!(
+                !config
+                    .state_dir
+                    .join(format!("{}.maintenance", g.name))
+                    .try_exists()?,
+                "resume {} with tracking enabled before switching it to always-on",
+                g.name
+            );
+            continue;
+        }
+        let healthy = join_all(
+            g.members
+                .iter()
+                .map(|m| async { docker.healthy(&m.service).await.then(|| m.service.clone()) }),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+        let members = g
+            .members
+            .iter()
+            .map(|m| Member {
+                project: m
+                    .project
+                    .as_ref()
+                    .or(config.project.as_ref())
+                    .expect("validated Docker project")
+                    .clone(),
+                compose_service: m.compose_service.as_ref().unwrap_or(&m.service).clone(),
+                name: m.service.clone(),
+                dependencies: m.depends_on.clone(),
+            })
+            .collect();
+        let group = Group::new(
+            g.name.clone(),
+            members,
+            docker.clone(),
+            Policy {
+                idle: Duration::from_millis(g.idle_ms),
+                wait: Duration::from_millis(g.wait_ms),
+                max_waiters: g.max_waiters,
+            },
+            &config.state_dir,
+            healthy,
+        )
+        .map_err(|e| anyhow!(e))?;
+        if config.request_metrics {
+            let _ = group.log.set(access_log.cloned().unwrap());
+        }
+        for member in &g.members {
+            let dest = &docker.destinations[&member.service];
+            dest.group
+                .set(Arc::downgrade(&group))
+                .expect("unique service");
+            if dest
+                .instance
+                .load()
+                .as_ref()
+                .is_some_and(|i| i.origin.is_some())
+            {
+                group.external_start();
+            }
+        }
+        groups.insert(g.name.clone(), group);
+    }
+    Ok((
+        Table {
+            routes: routes(config, docker, &groups)?,
+            groups,
+        },
+        observers,
+    ))
 }

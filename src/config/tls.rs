@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::path::PathBuf;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Tls {
     Manual {
@@ -24,14 +24,14 @@ pub enum Tls {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PemPair {
     pub cert: PathBuf,
     pub key: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoTls {
     pub domain: String,
