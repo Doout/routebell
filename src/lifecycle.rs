@@ -14,7 +14,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Notify, watch},
     time::{Instant, timeout_at},
@@ -27,10 +27,13 @@ pub trait Backend: Send + Sync + 'static {
     /// Return when the destination passes its readiness check.
     async fn ready(&self, member: &str) -> Result<(), String>;
     /// Idempotent for an already stopped member.
-    async fn stop(&self, member: &str) -> Result<(), String>;
+    /// Returns true when the backend actually stopped or paused this member.
+    async fn stop(&self, member: &str) -> Result<bool, String>;
 }
 
 pub struct Member {
+    pub project: String,
+    pub compose_service: String,
     pub name: String,
     pub dependencies: Vec<String>,
 }
@@ -44,6 +47,7 @@ pub struct Policy {
 
 #[derive(Debug)]
 pub enum AdmissionError {
+    MultipleProjects,
     UnknownMember,
     Maintenance,
     Full,
@@ -54,6 +58,7 @@ pub enum AdmissionError {
 impl AdmissionError {
     pub fn status_code(&self) -> u16 {
         match self {
+            Self::MultipleProjects => 409,
             Self::UnknownMember => 404,
             Self::Maintenance | Self::Backend(_) => 503,
             Self::Full => 429,
@@ -65,6 +70,7 @@ impl AdmissionError {
 impl fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MultipleProjects => f.write_str("group spans multiple Compose projects"),
             Self::UnknownMember => f.write_str("unknown group member"),
             Self::Maintenance => f.write_str("group is in maintenance"),
             Self::Full => f.write_str("group wake queue is full"),
@@ -94,6 +100,15 @@ pub struct MemberTiming {
 
 #[derive(Serialize)]
 pub struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub members: Vec<String>,
+    pub can_wake: bool,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub slept_at: Option<time::OffsetDateTime>,
     pub name: String,
     pub state: &'static str,
     pub active: usize,
@@ -117,6 +132,16 @@ struct Wake {
     errors: Mutex<Vec<Option<String>>>,
 }
 
+impl Wake {
+    fn error(&self, member: Option<usize>) -> Option<String> {
+        let errors = self.errors.lock().unwrap();
+        match member {
+            Some(i) => errors[i].clone(),
+            None => errors.iter().flatten().next().cloned(),
+        }
+    }
+}
+
 struct State {
     phase: Phase,
     maintenance: bool,
@@ -134,9 +159,19 @@ struct State {
     last_stop_error: Option<String>,
     retry_stop_at: Option<Instant>,
     restop: bool,
+    slept_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SleepRecord {
+    members: BTreeMap<String, Vec<String>>,
+    #[serde(with = "time::serde::rfc3339")]
+    at: time::OffsetDateTime,
 }
 
 pub struct Group {
+    enrollment: BTreeMap<String, Vec<String>>,
+    sleep_marker: PathBuf,
     name: String,
     backend: Arc<dyn Backend>,
     policy: Policy,
@@ -246,6 +281,16 @@ impl Group {
         if policy.idle.is_zero() || policy.wait.is_zero() || policy.max_waiters == 0 {
             return Err("idle interval, admission deadline and queue size must be positive".into());
         }
+        let mut enrollment: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for member in &members {
+            enrollment
+                .entry(member.project.clone())
+                .or_default()
+                .push(member.compose_service.clone());
+        }
+        for names in enrollment.values_mut() {
+            names.sort();
+        }
         let Graph {
             nodes,
             index,
@@ -268,7 +313,19 @@ impl Group {
         let maintenance = intent
             .try_exists()
             .map_err(|e| format!("read maintenance intent: {e}"))?;
+        let sleep_marker = state_dir.join(format!("{name}.slept"));
+        let slept_at = match crate::storage::read_json::<SleepRecord>(&sleep_marker) {
+            Ok(record) => record
+                .filter(|record| record.members == enrollment)
+                .map(|record| record.at),
+            Err(error) => {
+                eprintln!("could not load last sleep for {name}: {error:#}");
+                None
+            }
+        };
         let group = Arc::new(Self {
+            enrollment,
+            sleep_marker,
             name,
             backend,
             policy,
@@ -298,6 +355,7 @@ impl Group {
                 last_stop_error: None,
                 retry_stop_at: None,
                 restop: false,
+                slept_at,
             }),
             changed: watch::channel(()).0,
             driver: Arc::new(Notify::new()),
@@ -310,7 +368,10 @@ impl Group {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let s = self.state.lock().unwrap();
+        self.snapshot_locked(&self.state.lock().unwrap())
+    }
+
+    fn snapshot_locked(&self, s: &State) -> Snapshot {
         let state = if s.maintenance {
             "maintenance"
         } else {
@@ -321,7 +382,16 @@ impl Group {
                 Phase::Stopping => "stopping",
             }
         };
+        let project = if self.enrollment.len() == 1 {
+            self.enrollment.keys().next().cloned()
+        } else {
+            None
+        };
         Snapshot {
+            can_wake: !s.maintenance && project.is_some(),
+            project,
+            members: self.enrollment.values().flatten().cloned().collect(),
+            slept_at: s.slept_at,
             name: self.name.clone(),
             state,
             active: s.active,
@@ -395,14 +465,35 @@ impl Group {
             .index
             .get(member)
             .ok_or(AdmissionError::UnknownMember)?;
+        self.admit_target(Some(i), |_| pin()).await
+    }
+
+    pub async fn wake_all(self: &Arc<Self>) -> Result<Snapshot, AdmissionError> {
+        if self.enrollment.len() != 1 {
+            return Err(AdmissionError::MultipleProjects);
+        }
+        self.admit_target(None, |s| self.snapshot_locked(s))
+            .await
+            .map(|(_, snapshot)| snapshot)
+    }
+
+    async fn admit_target<T>(
+        self: &Arc<Self>,
+        member: Option<usize>,
+        pin: impl FnOnce(&State) -> T,
+    ) -> Result<(ActivityGuard, T), AdmissionError> {
+        let ready = |s: &State| match member {
+            Some(i) => s.ready[i],
+            None => s.phase == Phase::Awake && s.ready.iter().all(|v| *v),
+        };
         {
             let mut s = self.state.lock().unwrap();
             if s.maintenance {
                 return Err(AdmissionError::Maintenance);
             }
-            if s.ready[i] {
+            if ready(&s) {
                 s.active += 1;
-                return Ok((ActivityGuard(self.clone()), pin()));
+                return Ok((ActivityGuard(self.clone()), pin(&s)));
             }
             if s.waiters >= self.policy.max_waiters {
                 return Err(AdmissionError::Full);
@@ -423,14 +514,12 @@ impl Group {
                 if Instant::now() >= deadline {
                     return Err(AdmissionError::Deadline);
                 }
-                if let Some(wake) = &attempt
-                    && let Some(e) = &wake.errors.lock().unwrap()[i]
-                {
-                    return Err(AdmissionError::Backend(e.clone()));
+                if let Some(e) = attempt.as_ref().and_then(|wake| wake.error(member)) {
+                    return Err(AdmissionError::Backend(e));
                 }
-                if s.ready[i] {
+                if ready(&s) {
                     s.active += 1;
-                    return Ok((ActivityGuard(self.clone()), pin()));
+                    return Ok((ActivityGuard(self.clone()), pin(&s)));
                 }
                 match s.phase {
                     Phase::Asleep | Phase::Awake => {
@@ -438,10 +527,8 @@ impl Group {
                     }
                     Phase::Starting => {
                         attempt.clone_from(&s.wake);
-                        if let Some(wake) = &attempt
-                            && let Some(e) = &wake.errors.lock().unwrap()[i]
-                        {
-                            return Err(AdmissionError::Backend(e.clone()));
+                        if let Some(e) = attempt.as_ref().and_then(|wake| wake.error(member)) {
+                            return Err(AdmissionError::Backend(e));
                         }
                     }
                     Phase::Stopping => {}

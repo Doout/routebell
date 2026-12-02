@@ -68,6 +68,19 @@ target/release/routebell status fixture/.run/manual/routebell.json
 
 After the last request finishes, the group can stop once it has been idle for 1.1 seconds. To clean up, stop the proxy with Ctrl-C and run `python3 fixture/lab.py down`.
 
+## Workload status and wake
+
+`GET /status` on the admin socket lists tracked groups. Each group includes its Compose service names in `members`, its `project` when all members belong to one project, and `can_wake`. The optional UTC `slept_at` timestamp is the last time Routebell confirmed that it stopped or paused the group. It survives restarts in the configured state directory and stays visible after a wake. Stop history starts with the first confirmed transition after upgrading. External stops, already-stopped containers and failed stop attempts do not establish a sleep time.
+
+`POST /wake/{group}` starts the group in dependency order. Concurrent wakes share the same operation. A successful response contains the group snapshot once every member is ready. Maintenance and cross-project groups return 409. Unknown or untracked groups return 404. Queue, deadline and backend failures return 429, 504 and 503 respectively.
+
+To grant another local service access to these two endpoints, set the optional `workload_socket` configuration field to a separate Unix socket path. Routebell creates it with mode `0660`. On Linux, place it in a setgid directory owned by the Routebell user and the shared group with mode `2750`. Give the client the shared group and mount that directory read-only in its container so socket replacements remain visible. The admin socket retains mode `0600`.
+
+```sh
+curl --unix-socket /run/routebell-workloads/workloads.sock http://localhost/status
+curl --unix-socket /run/routebell-workloads/workloads.sock -X POST http://localhost/wake/warehouse
+```
+
 ## License
 
 [Apache 2.0](LICENSE).

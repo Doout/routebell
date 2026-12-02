@@ -26,6 +26,7 @@ pub struct Config {
     pub tcp_nodelay: bool,
     pub tls: Option<Tls>,
     pub admin_socket: PathBuf,
+    pub workload_socket: Option<PathBuf>,
     pub state_dir: PathBuf,
     #[serde(default = "docker_socket")]
     pub docker_socket: PathBuf,
@@ -176,6 +177,7 @@ impl Config {
         )?;
         let base = path.parent().unwrap_or(Path::new("."));
         config.admin_socket = base.join(config.admin_socket);
+        config.workload_socket = config.workload_socket.map(|p| base.join(p));
         config.state_dir = base.join(config.state_dir);
         config.docker_socket = base.join(config.docker_socket);
         if let Some(Tls::Manual { cert, key }) = &mut config.tls {

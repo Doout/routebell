@@ -87,7 +87,7 @@ impl Docker {
                 .is_some_and(|health| health.status == "healthy"))
     }
 
-    pub(super) async fn change_running(&self, member: &str, run: bool) -> Result<()> {
+    pub(super) async fn change_running(&self, member: &str, run: bool) -> Result<bool> {
         let dest = self.destinations.get(member).context("unknown member")?;
         let discovery = dest
             .discovery
@@ -98,17 +98,17 @@ impl Docker {
         let instance = dest.instance.load_full();
         let Some(instance) = instance else {
             ensure!(!run, "missing or ambiguous enrolled service {member}");
-            return Ok(());
+            return Ok(false);
         };
         let id = instance
             .docker_id
             .as_deref()
             .context("instance has no Docker ID")?;
-        match (run, discovery.idle_action) {
+        let changed = match (run, discovery.idle_action) {
             (true, _) if instance.paused => self.transition(id, "unpause", 10).await?,
             (true, _) if !instance.running => self.transition(id, "start", 10).await?,
             (false, IdleAction::Pause) if instance.running => {
-                self.transition(id, "pause", 10).await?;
+                self.transition(id, "pause", 10).await?
             }
             (false, IdleAction::Stop) if instance.running || instance.paused => {
                 if instance.paused {
@@ -116,24 +116,30 @@ impl Docker {
                 }
                 let grace = dest.spec.stop_timeout_secs.unwrap_or(2);
                 self.transition(id, &format!("stop?t={grace}"), grace + 8)
-                    .await?;
+                    .await?
             }
-            _ => return Ok(()),
-        }
+            _ => return Ok(false),
+        };
         self.refresh_project(&discovery.project).await?;
-        Ok(())
+        Ok(changed)
     }
 
-    pub(super) async fn transition(&self, id: &str, action: &str, timeout_secs: u64) -> Result<()> {
+    pub(super) async fn transition(
+        &self,
+        id: &str,
+        action: &str,
+        timeout_secs: u64,
+    ) -> Result<bool> {
         let response = self
             .request(Method::POST, &format!("/containers/{id}/{action}"))
             .timeout(Duration::from_secs(timeout_secs))
             .send()
             .await?;
-        if response.status() != StatusCode::NOT_MODIFIED {
-            response.error_for_status()?;
+        if response.status() == StatusCode::NOT_MODIFIED {
+            return Ok(false);
         }
-        Ok(())
+        response.error_for_status()?;
+        Ok(true)
     }
 }
 
@@ -142,9 +148,10 @@ impl Backend for Docker {
     async fn start(&self, member: &str) -> Result<(), String> {
         self.change_running(member, true)
             .await
+            .map(|_| ())
             .map_err(|e| format!("{e:#}"))
     }
-    async fn stop(&self, member: &str) -> Result<(), String> {
+    async fn stop(&self, member: &str) -> Result<bool, String> {
         self.change_running(member, false)
             .await
             .map_err(|e| format!("{e:#}"))
