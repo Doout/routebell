@@ -1,6 +1,11 @@
 FROM rust:1.99.0-slim-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# Build dependencies from the lockfile before adding application source.
+RUN mkdir src \
+    && printf '%s\n' 'fn main() {}' > src/main.rs \
+    && cargo build --locked --release \
+    && cargo clean --release -p routebell
 COPY src/ src/
 RUN cargo build --locked --release
 
