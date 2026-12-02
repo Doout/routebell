@@ -6,7 +6,10 @@ use wayframe_listeners::Tls;
 
 use crate::config::PemPair;
 
-use super::{Identity, Renewal, now, prepare_bundle};
+use super::{
+    Renewal,
+    identity::{Identity, now, prepare_bundle},
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_PEM_BYTES: u64 = 65_536;

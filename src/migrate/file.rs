@@ -8,8 +8,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::migrate::{
-    Labels, MigrationOptions, Route, middleware, object_name, overlap, read_input, router,
+use super::{
+    Labels, MigrationOptions,
+    fields::object_name,
+    middleware::middleware,
+    read_input,
+    routing::{Route, overlap, router},
 };
 
 #[derive(Deserialize)]
@@ -346,7 +350,7 @@ fn translate(dynamic: Dynamic, override_tls: Option<Value>, check: bool) -> Resu
     Ok((config, tls_required))
 }
 
-pub fn run(args: &[String]) -> Result<()> {
+pub(super) fn run(args: &[String]) -> Result<()> {
     const USAGE: &str = "usage: routebell migrate file-check DYNAMIC.json | file-export DYNAMIC.json [--tls TLS.json]";
     let [operation, filename, options @ ..] = args else {
         bail!("{USAGE}");

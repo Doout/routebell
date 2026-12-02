@@ -9,8 +9,8 @@ use instant_acme::{
 };
 use tokio::time::timeout;
 
-use super::dns::CloudflareDns;
-use super::{read_json, save_json};
+use super::dns::DnsProvider;
+use super::storage::{read_json, save_json};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -70,7 +70,7 @@ fn is_loopback(host: &str) -> bool {
 
 pub(super) async fn issue(
     account: &Account,
-    dns: &CloudflareDns,
+    dns: &impl DnsProvider,
     domain: &str,
     include_apex: bool,
     pending_records: &Path,
@@ -105,12 +105,12 @@ pub(super) async fn issue(
     result
 }
 
-pub(super) async fn cleanup_pending(dns: &CloudflareDns, pending_records: &Path) -> Result<()> {
+pub(super) async fn cleanup_pending(dns: &impl DnsProvider, pending_records: &Path) -> Result<()> {
     let ids = read_json(pending_records).context("read pending ACME DNS records")?;
     delete_records(dns, pending_records, ids.unwrap_or_default()).await
 }
 
-async fn delete_records(dns: &CloudflareDns, path: &Path, ids: Vec<String>) -> Result<()> {
+async fn delete_records(dns: &impl DnsProvider, path: &Path, ids: Vec<String>) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -134,7 +134,7 @@ async fn delete_records(dns: &CloudflareDns, path: &Path, ids: Vec<String>) -> R
 
 async fn complete_order(
     order: &mut Order,
-    dns: &CloudflareDns,
+    dns: &impl DnsProvider,
     domain: &str,
     include_apex: bool,
     pending_records: &Path,
