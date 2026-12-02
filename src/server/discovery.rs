@@ -34,6 +34,7 @@ impl Entry {
     async fn start(plan: Plan, version: Version, app: &App) -> Result<Self> {
         let mut docker = Docker::new(&plan.config)?;
         docker.generation = Some(plan.ids);
+        docker.calls = app.docker.calls.clone();
         let docker = Arc::new(docker);
         docker.refresh().await?;
         let (table, observers) = enroll(&plan.config, &docker, app.access_log.as_ref()).await?;
@@ -171,6 +172,13 @@ impl Inventory {
                 for entry in self.entries.values() {
                     table.routes.extend(entry.table.routes.iter().cloned());
                     table.groups.extend(entry.table.groups.clone());
+                    for (network, dests) in &entry.table.peers {
+                        table
+                            .peers
+                            .entry(network.clone())
+                            .or_default()
+                            .extend(dests.iter().cloned());
+                    }
                 }
                 table.routes.sort_by_key(|r| std::cmp::Reverse(r.priority));
                 app.table.store(Arc::new(table));

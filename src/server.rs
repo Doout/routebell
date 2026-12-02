@@ -53,6 +53,7 @@ impl Route {
 
 #[derive(Default, Clone)]
 struct Table {
+    peers: BTreeMap<String, Vec<Arc<Destination>>>,
     routes: Vec<Arc<Route>>,
     groups: BTreeMap<String, Arc<Group>>,
 }
@@ -224,7 +225,7 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
     });
     let tcp_listeners = tcp::bind(config.tcp_routes, &docker).await?;
     let result = tokio::try_join!(
-        tcp::serve(tcp_listeners),
+        tcp::serve(tcp_listeners, app.clone()),
         serve_tcp(ingress, primary, limits.clone(), tls, shutdown()),
         async {
             if let Some(listener) = http {
@@ -406,8 +407,20 @@ async fn enroll(
         }
         groups.insert(g.name.clone(), group);
     }
+    let mut peers = BTreeMap::<String, Vec<Arc<Destination>>>::new();
+    for dest in docker.destinations.values() {
+        if let Some(network) = dest.network()
+            && (dest.group.get().is_some() || dest.observer.get().is_some())
+        {
+            peers
+                .entry(network.to_owned())
+                .or_default()
+                .push(dest.clone());
+        }
+    }
     Ok((
         Table {
+            peers,
             routes: routes(config, docker, &groups)?,
             groups,
         },

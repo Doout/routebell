@@ -12,7 +12,6 @@ use tokio::{
 pub(super) struct Listener {
     listener: TcpListener,
     destination: Arc<Destination>,
-    peers: Vec<Arc<Destination>>,
 }
 
 pub(super) async fn bind(routes: Vec<TcpRoute>, docker: &Docker) -> Result<Vec<Listener>> {
@@ -36,32 +35,22 @@ pub(super) async fn bind(routes: Vec<TcpRoute>, docker: &Docker) -> Result<Vec<L
             .with_context(|| format!("bind TCP route {}", route.listen))?;
         let listener = socket.listen(1024)?;
         let destination = docker.destinations[&route.service].clone();
-        let peers = docker
-            .destinations
-            .values()
-            .filter(|d| {
-                d.network() == destination.network()
-                    && (d.group.get().is_some() || d.observer.get().is_some())
-            })
-            .cloned()
-            .collect();
         bound.push(Listener {
             listener,
             destination,
-            peers,
         });
     }
     Ok(bound)
 }
 
-pub(super) async fn serve(bound: Vec<Listener>) -> Result<()> {
+pub(super) async fn serve(bound: Vec<Listener>, app: Arc<super::App>) -> Result<()> {
     let mut listeners = JoinSet::new();
     for Listener {
         listener,
         destination: dest,
-        peers,
     } in bound
     {
+        let app = app.clone();
         listeners.spawn(async move {
             let mut clients = JoinSet::new();
             let shutdown = super::shutdown();
@@ -70,7 +59,9 @@ pub(super) async fn serve(bound: Vec<Listener>) -> Result<()> {
                 tokio::select! {
                     result = listener.accept(), if clients.len() < 4096 => {
                         let (client, peer) = result?;
-                        let source = peers.iter().find(|d| d.instance.load().as_ref().and_then(|i| i.address).is_some_and(|a| a.ip() == peer.ip()))
+                        let table=app.table.load();
+                        let peers=dest.network().and_then(|n|table.peers.get(n));
+                        let source = peers.into_iter().flatten().find(|d| d.instance.load().as_ref().and_then(|i| i.address).is_some_and(|a| a.ip() == peer.ip()))
                             .cloned();
                         let dest = dest.clone();
                         clients.spawn(async move {

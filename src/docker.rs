@@ -109,7 +109,7 @@ pub struct Docker {
     probes: Client,
     projects: BTreeSet<String>,
     pub destinations: BTreeMap<String, Arc<Destination>>,
-    pub calls: AtomicU64,
+    pub calls: Arc<AtomicU64>,
     refresh_lock: Mutex<tokio::time::Instant>,
     pub(super) generation: Option<BTreeMap<String, String>>,
     lifecycle_enabled: tokio::sync::RwLock<bool>,
@@ -216,7 +216,7 @@ impl Docker {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             destinations,
-            calls: AtomicU64::new(0),
+            calls: Arc::default(),
             refresh_lock: Mutex::new(tokio::time::Instant::now()),
             generation: None,
             lifecycle_enabled: tokio::sync::RwLock::new(true),
