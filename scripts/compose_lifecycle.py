@@ -44,7 +44,7 @@ def apply_groups(config, specs, records):
                 service_names.add(alias)
 
         for name, (service, labels) in enrolled.items():
-            unknown = labels.keys() - {"group", "idle-ms", "wait-ms", "stop-timeout-secs", "port", "idle-action", "member-idle-action", "resume-ready-path"}
+            unknown = labels.keys() - {"group", "idle-ms", "wait-ms", "stop-timeout-secs", "port", "idle-action", "member-idle-action", "ready-path", "resume-ready-path"}
             if unknown or not labels.get("group"):
                 raise ValueError(f"{project}/{name} has invalid Routebell lifecycle labels")
             group_name = labels["group"]
@@ -82,7 +82,11 @@ def apply_groups(config, specs, records):
                     raise ValueError(f"{project}/{name} depends on {dependency} outside its lifecycle group")
                 dependencies.append(aliases[dependency])
             member = {"service": aliases[name], "compose_service": name, "project": project,
-                      "network": network, "port": port, "docker_health": True, "depends_on": dependencies}
+                      "network": network, "port": port, "depends_on": dependencies}
+            if "ready-path" in labels:
+                member["ready_path"] = labels["ready-path"]
+            else:
+                member["docker_health"] = True
             if "stop-timeout-secs" in labels:
                 member["stop_timeout_secs"] = int(labels["stop-timeout-secs"])
             if "resume-ready-path" in labels:
