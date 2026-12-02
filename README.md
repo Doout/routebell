@@ -81,6 +81,10 @@ curl --unix-socket /run/routebell-workloads/workloads.sock http://localhost/stat
 curl --unix-socket /run/routebell-workloads/workloads.sock -X POST http://localhost/wake/warehouse
 ```
 
+## Managed networks
+
+The experimental Linux network driver can wake fully stopped Compose services by name or cached IPv4 address. See the [managed network pilot](experimental/network/README.md) for its scope and end-to-end test.
+
 ## License
 
 [Apache 2.0](LICENSE).

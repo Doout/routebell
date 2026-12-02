@@ -458,6 +458,17 @@ impl Group {
             .map(|(guard, ())| guard)
     }
 
+    /// Hold a running caller awake while it uses another managed service.
+    /// A caller still doing its startup work must be able to contact a dependency.
+    pub fn outbound_activity(self: &Arc<Self>) -> Result<ActivityGuard, AdmissionError> {
+        let mut state = self.state.lock().unwrap();
+        if state.maintenance || matches!(state.phase, Phase::Stopping) {
+            return Err(AdmissionError::Maintenance);
+        }
+        state.active += 1;
+        Ok(ActivityGuard(self.clone()))
+    }
+
     /// Pin the discovered destination while its readiness and admission share the same lock.
     pub async fn admit_with<T>(
         self: &Arc<Self>,
