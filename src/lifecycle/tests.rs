@@ -10,6 +10,7 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
     fail_once: Mutex<HashSet<String>>,
+    stopped: Mutex<HashSet<String>>,
 }
 
 impl Fake {
@@ -46,13 +47,16 @@ impl Fake {
 #[async_trait]
 impl Backend for Fake {
     async fn start(&self, member: &str) -> Result<(), String> {
-        self.perform("start", member).await
+        self.perform("start", member).await?;
+        self.stopped.lock().unwrap().remove(member);
+        Ok(())
     }
     async fn ready(&self, member: &str) -> Result<(), String> {
         self.perform("ready", member).await
     }
-    async fn stop(&self, member: &str) -> Result<(), String> {
-        self.perform("stop", member).await
+    async fn stop(&self, member: &str) -> Result<bool, String> {
+        self.perform("stop", member).await?;
+        Ok(self.stopped.lock().unwrap().insert(member.to_owned()))
     }
 }
 
@@ -83,6 +87,8 @@ const POLICY: Policy = Policy {
 
 fn member(name: &str, deps: &[&str]) -> Member {
     Member {
+        project: "project".into(),
+        compose_service: name.into(),
         name: name.into(),
         dependencies: deps.iter().map(|&s| s.into()).collect(),
     }
@@ -115,7 +121,8 @@ fn request(
 }
 
 async fn until(mut check: impl FnMut() -> bool) {
-    for _ in 0..256 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
         if check() {
             return;
         }
@@ -279,7 +286,7 @@ async fn maintenance_survives_restart_and_restops_external_starts_until_resume()
     let group = setup(&dir, &fake, POLICY, vec![member("api", &[])], &["api"]);
     group.set_maintenance(true).await.unwrap();
     assert_eq!(fake.count("stop/api"), 1);
-    assert_eq!(group.snapshot().persistent_writes, 1);
+    assert_eq!(group.snapshot().persistent_writes, 2);
     drop(group);
     let group = setup(&dir, &fake, POLICY, vec![member("api", &[])], &[]);
     until(|| fake.count("stop/api") == 2).await;
@@ -328,4 +335,110 @@ async fn invalidation_rechecks_replacement_and_transitive_dependents() {
     assert_eq!(fake.count("ready/db"), 2);
     assert_eq!(fake.count("start/api"), 1);
     assert_eq!(fake.count("start/other"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_wake_joins_traffic_and_waits_for_every_member() {
+    let dir = Directory::new();
+    let fake = Arc::new(Fake::default());
+    let gate = fake.hold("ready/worker");
+    let group = setup(
+        &dir,
+        &fake,
+        POLICY,
+        vec![member("db", &[]), member("worker", &["db"])],
+        &[],
+    );
+    let traffic = group.admit("db").await.unwrap();
+    let wake = |group: &Arc<Group>| {
+        let group = group.clone();
+        tokio::spawn(async move { group.wake_all().await })
+    };
+    let first = wake(&group);
+    let second = wake(&group);
+    until(|| group.snapshot().waiters == 2).await;
+    gate.add_permits(1);
+    for task in [first, second] {
+        let snapshot = task.await.unwrap().unwrap();
+        assert_eq!(snapshot.state, "awake");
+        assert_eq!(snapshot.ready, ["db", "worker"]);
+        assert_eq!(snapshot.wakes, 1);
+    }
+    assert_eq!(group.wake_all().await.unwrap().wakes, 1);
+    assert_eq!(fake.count("start/worker"), 1);
+    drop(traffic);
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_wake_recovers_partial_readiness_and_respects_maintenance() {
+    let dir = Directory::new();
+    let fake = Arc::new(Fake::default());
+    fake.fail_once.lock().unwrap().insert("ready/worker".into());
+    let group = setup(
+        &dir,
+        &fake,
+        POLICY,
+        vec![member("api", &[]), member("worker", &[])],
+        &["api"],
+    );
+    assert!(matches!(
+        group.wake_all().await,
+        Err(AdmissionError::Backend(_))
+    ));
+    assert_eq!(group.wake_all().await.unwrap().ready.len(), 2);
+    group.set_maintenance(true).await.unwrap();
+    assert!(!group.snapshot().can_wake);
+    assert!(matches!(
+        group.wake_all().await,
+        Err(AdmissionError::Maintenance)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sleep_history_requires_a_confirmed_transition_and_matching_compose_membership() {
+    let dir = Directory::new();
+    let fake = Arc::new(Fake::default());
+    let api = || Member {
+        compose_service: "api".into(),
+        ..member("logical-api", &[])
+    };
+    let group = setup(&dir, &fake, POLICY, vec![api()], &[]);
+    let snapshot = group.snapshot();
+    assert_eq!(snapshot.project.as_deref(), Some("project"));
+    assert_eq!(snapshot.members, ["api"]);
+    assert!(snapshot.slept_at.is_none());
+    group.wake_all().await.unwrap();
+    fake.fail_once
+        .lock()
+        .unwrap()
+        .insert("stop/logical-api".into());
+    advance(POLICY.idle).await;
+    until(|| group.snapshot().last_stop_error.is_some()).await;
+    assert!(group.snapshot().slept_at.is_none());
+    advance(Duration::from_secs(1)).await;
+    until(|| group.snapshot().state == "asleep").await;
+    let at = group.snapshot().slept_at.unwrap();
+    drop(group);
+
+    let group = setup(&dir, &fake, POLICY, vec![api()], &[]);
+    group.set_maintenance(true).await.unwrap();
+    assert_eq!(group.snapshot().slept_at, Some(at));
+    assert_eq!(group.snapshot().persistent_writes, 1);
+    group.set_maintenance(false).await.unwrap();
+    assert_eq!(group.wake_all().await.unwrap().slept_at.unwrap(), at);
+    drop(group);
+
+    let other_project = Member {
+        project: "other".into(),
+        ..member("other-api", &[])
+    };
+    let group = setup(&dir, &fake, POLICY, vec![api(), other_project], &[]);
+    let snapshot = group.snapshot();
+    assert!(snapshot.slept_at.is_none());
+    assert!(snapshot.project.is_none());
+    assert!(!snapshot.can_wake);
+    assert!(matches!(
+        group.wake_all().await,
+        Err(AdmissionError::MultipleProjects)
+    ));
 }

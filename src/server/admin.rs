@@ -1,4 +1,5 @@
 use super::App;
+use crate::lifecycle::AdmissionError;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json,
@@ -32,6 +33,26 @@ pub(super) async fn status(State(app): State<Arc<App>>) -> Json<serde_json::Valu
     }, "groups":groups }))
 }
 
+pub(super) async fn wake(
+    State(app): State<Arc<App>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    app.management_rpcs.fetch_add(1, Relaxed);
+    let Some(group) = app.groups.get(&name) else {
+        return (StatusCode::NOT_FOUND, "unknown or untracked group").into_response();
+    };
+    match group.wake_all().await {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(error) => {
+            let code = match error {
+                AdmissionError::Maintenance => StatusCode::CONFLICT,
+                _ => StatusCode::from_u16(error.status_code()).expect("valid admission status"),
+            };
+            (code, error.to_string()).into_response()
+        }
+    }
+}
+
 pub(super) async fn manage(
     State(app): State<Arc<App>>,
     AxumPath((op, name)): AxumPath<(String, String)>,
@@ -61,7 +82,7 @@ impl Drop for AdminSocket {
     }
 }
 
-pub(super) async fn bind_admin(path: &Path) -> Result<(UnixListener, AdminSocket)> {
+pub(super) async fn bind_admin(path: &Path, mode: u32) -> Result<(UnixListener, AdminSocket)> {
     let parent = path.parent().context("admin socket requires a directory")?;
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)?;
@@ -92,6 +113,6 @@ pub(super) async fn bind_admin(path: &Path) -> Result<(UnixListener, AdminSocket
         path: path.to_owned(),
         _lock: lock,
     };
-    std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    std::fs::set_permissions(path, Permissions::from_mode(mode))?;
     Ok((listener, socket))
 }
