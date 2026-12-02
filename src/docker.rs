@@ -134,7 +134,7 @@ impl Docker {
                             port: member.port.context("Docker backend requires a port")?,
                             compose_only: group.compose_only,
                             tracked: config.tracking && group.tracking,
-                            idle_action: group.idle_action,
+                            idle_action: member.idle_action.unwrap_or(group.idle_action),
                         }),
                         None,
                     )
@@ -482,5 +482,24 @@ mod tests {
             assert_eq!(instance.origin.is_some(), address, "{state}");
             assert_eq!(instance.resumed, resumed, "{state}");
         }
+    }
+    #[test]
+    fn member_idle_action_can_override_the_group_default() {
+        let mut config = config(json!([
+            {"service":"web","project":"a","network":"blue","port":8000,"ready_path":"/","idle_action":"stop"},
+            {"service":"db","project":"a","network":"blue","port":5432,"docker_health":true}
+        ]));
+        config.groups[0].idle_action = IdleAction::Pause;
+        config.validate().unwrap();
+        let docker = Docker::new(&config).unwrap();
+        let action = |service| {
+            docker.destinations[service]
+                .discovery
+                .as_ref()
+                .unwrap()
+                .idle_action
+        };
+        assert!(matches!(action("web"), IdleAction::Stop));
+        assert!(matches!(action("db"), IdleAction::Pause));
     }
 }

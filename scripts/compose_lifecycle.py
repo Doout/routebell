@@ -44,7 +44,7 @@ def apply_groups(config, specs, records):
                 service_names.add(alias)
 
         for name, (service, labels) in enrolled.items():
-            unknown = labels.keys() - {"group", "idle-ms", "wait-ms", "stop-timeout-secs", "port", "idle-action", "resume-ready-path"}
+            unknown = labels.keys() - {"group", "idle-ms", "wait-ms", "stop-timeout-secs", "port", "idle-action", "member-idle-action", "resume-ready-path"}
             if unknown or not labels.get("group"):
                 raise ValueError(f"{project}/{name} has invalid Routebell lifecycle labels")
             group_name = labels["group"]
@@ -87,6 +87,11 @@ def apply_groups(config, specs, records):
                 member["stop_timeout_secs"] = int(labels["stop-timeout-secs"])
             if "resume-ready-path" in labels:
                 member["resume_ready_path"] = labels["resume-ready-path"]
+            if "member-idle-action" in labels:
+                action = labels["member-idle-action"]
+                if action not in {"pause", "stop"}:
+                    raise ValueError(f"invalid member-idle-action label for {project}/{name}")
+                member["idle_action"] = action
             group["members"].append(member)
 
     if not additions:

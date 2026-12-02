@@ -76,6 +76,7 @@ pub struct Service {
     pub port: Option<u16>,
     pub ready_path: Option<String>,
     pub resume_ready_path: Option<String>,
+    pub idle_action: Option<IdleAction>,
     #[serde(default)]
     pub docker_health: bool,
     pub stop_timeout_secs: Option<u64>,
@@ -284,6 +285,7 @@ impl Config {
                         m.port.is_none()
                             && m.ready_path.is_none()
                             && m.resume_ready_path.is_none()
+                            && m.idle_action.is_none()
                             && !m.docker_health
                             && m.stop_timeout_secs.is_none()
                             && m.project.is_none()
