@@ -1,0 +1,59 @@
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build and smoke test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/doout/routebell:sha-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$IMAGE" .
+      - name: Smoke test
+        run: |
+          set -eu
+          smoke_cfg="$RUNNER_TEMP/routebell-smoke.json"
+          cat > "$smoke_cfg" <<'JSON'
+          {
+            "listen": "127.0.0.1:8080",
+            "admin_socket": "/tmp/routebell.sock",
+            "state_dir": "/tmp/routebell-state",
+            "tracking": false,
+            "groups": [{"name": "smoke", "idle_ms": 1000, "wait_ms": 1000, "max_waiters": 1,
+                        "members": [{"service": "smoke", "upstream": "http://127.0.0.1:8081"}]}],
+            "routes": [{"prefix": "/", "group": "smoke", "service": "smoke"}]
+          }
+          JSON
+          docker run --rm --entrypoint docker "$IMAGE" compose version
+          docker run --rm --entrypoint python3 "$IMAGE" /usr/local/lib/routebell/docker_candidate.py --help
+          docker run --detach --name routebell-smoke --mount "type=bind,src=$smoke_cfg,dst=/etc/routebell/config.json,readonly" "$IMAGE"
+          trap 'docker logs routebell-smoke; docker rm -f routebell-smoke' EXIT
+          for attempt in {1..30}; do
+            if docker exec routebell-smoke routebell status /etc/routebell/config.json; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Publish to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
