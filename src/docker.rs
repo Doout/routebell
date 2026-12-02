@@ -1,6 +1,7 @@
 mod backend;
 mod direct;
 mod events;
+mod savings;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -67,6 +68,8 @@ pub struct Instance {
     pub(crate) address: Option<SocketAddr>,
     pub origin: Option<Origin>,
     running: bool,
+    stopped: bool,
+    direct: bool,
     pub(crate) paused: bool,
     resumed: bool,
 }
@@ -77,6 +80,7 @@ pub struct Destination {
     group_name: String,
     discovery: Option<Discovery>,
     pub group: OnceLock<Weak<Group>>,
+    pub observer: OnceLock<Arc<crate::lifecycle::observe::Observer>>,
     pub instance: ArcSwapOption<Instance>,
 }
 
@@ -87,6 +91,7 @@ struct Discovery {
     port: u16,
     compose_only: bool,
     tracked: bool,
+    observe_only: bool,
     idle_action: IdleAction,
 }
 
@@ -124,6 +129,8 @@ impl Docker {
                             address: None,
                             origin: Some(origin),
                             running: true,
+                            stopped: false,
+                            direct: false,
                             paused: false,
                             resumed: false,
                         })),
@@ -151,6 +158,7 @@ impl Docker {
                                 .clone(),
                             port: member.port.context("Docker backend requires a port")?,
                             compose_only: group.compose_only,
+                            observe_only: group.observe_only,
                             tracked: config.tracking && group.tracking,
                             idle_action: member.idle_action.unwrap_or(group.idle_action),
                         }),
@@ -164,6 +172,7 @@ impl Docker {
                         group_name: group.name.clone(),
                         discovery,
                         group: OnceLock::new(),
+                        observer: OnceLock::new(),
                         instance: ArcSwapOption::from(instance),
                     }),
                 );
@@ -280,18 +289,15 @@ impl Docker {
                     );
                     let running = row.state == "running";
                     let paused = row.state == "paused";
+                    let direct = self
+                        .direct_policy(row)
+                        .is_some_and(|p| p.port == discovery.port);
                     let address = row
                         .network_settings
                         .networks
                         .get(&discovery.network)
                         .and_then(|net| net.ip.parse::<IpAddr>().or_else(|_| net.ipv6.parse()).ok())
-                        .filter(|_| {
-                            running
-                                || (paused
-                                    && self
-                                        .direct_policy(row)
-                                        .is_some_and(|p| p.port == discovery.port))
-                        })
+                        .filter(|_| running || (paused && direct))
                         .map(|ip| SocketAddr::new(ip, discovery.port));
                     let resumed = running
                         && old.as_ref().is_some_and(|previous| {
@@ -303,6 +309,8 @@ impl Docker {
                         origin: address.map(|a| format!("http://{a}").parse()).transpose()?,
                         address,
                         running,
+                        stopped: row.state == "exited",
+                        direct,
                         paused,
                         resumed,
                     })
@@ -314,6 +322,8 @@ impl Docker {
                         && a.address == b.address
                         && a.running == b.running
                         && a.paused == b.paused
+                        && a.stopped == b.stopped
+                        && a.direct == b.direct
                 }
                 (None, None) => true,
                 _ => false,

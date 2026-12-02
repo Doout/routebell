@@ -72,7 +72,7 @@ struct Ingress {
     secure: bool,
 }
 
-async fn shutdown() {
+pub(crate) async fn shutdown() {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("SIGTERM handler");
     tokio::select! { _ = term.recv()=>{}, _ = tokio::signal::ctrl_c()=>{} }
@@ -104,9 +104,38 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         .refresh()
         .await
         .context("discover enrolled containers")?;
+    let has_observers = config.groups.iter().any(|g| g.observe_only);
+    let access_log = (config.request_metrics || config.access_log || has_observers)
+        .then(ingress::AccessLog::new)
+        .transpose()?
+        .map(Arc::new);
+    let mut observers = Vec::new();
     let mut groups = BTreeMap::new();
     for g in &config.groups {
-        if !config.tracking || !g.tracking {
+        if g.observe_only {
+            let obs = crate::lifecycle::observe::Observer::new(
+                g.name.clone(),
+                Duration::from_millis(g.idle_ms),
+                g.members.iter().all(|m| {
+                    docker.destinations[&m.service]
+                        .instance
+                        .load()
+                        .as_ref()
+                        .is_some_and(|i| i.origin.is_some() && !i.paused)
+                }),
+                access_log.clone().unwrap(),
+            );
+            for m in &g.members {
+                assert!(
+                    docker.destinations[&m.service]
+                        .observer
+                        .set(obs.clone())
+                        .is_ok()
+                );
+            }
+            observers.push(obs);
+        }
+        if g.observe_only || !config.tracking || !g.tracking {
             ensure!(
                 !config
                     .state_dir
@@ -154,6 +183,9 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
             healthy,
         )
         .map_err(|e| anyhow!(e))?;
+        if config.request_metrics {
+            let _ = group.log.set(access_log.clone().unwrap());
+        }
         for member in &g.members {
             let dest = &docker.destinations[&member.service];
             dest.group
@@ -210,10 +242,7 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         read_timeout: config.request_read_timeout_ms.map(Duration::from_millis),
         raw_access_log: config.access_log,
         request_metrics: config.request_metrics,
-        access_log: (config.access_log || config.request_metrics)
-            .then(ingress::AccessLog::new)
-            .transpose()?
-            .map(Arc::new),
+        access_log,
         http_redirect: config
             .http_redirect
             .map(|r| {
@@ -233,6 +262,23 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         forwarded: 0.into(),
         management_rpcs: 0.into(),
         status_reads: 0.into(),
+    });
+    let observation_timer = has_observers.then(|| {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                for obs in &observers {
+                    obs.tick();
+                }
+            }
+        })
+    });
+    let savings = app.request_metrics.then(|| {
+        tokio::spawn(
+            docker
+                .clone()
+                .sample_savings(app.access_log.clone().unwrap()),
+        )
     });
     let traffic_reporter = app.request_metrics.then(|| {
         let app = app.clone();
@@ -283,10 +329,13 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         ..Default::default()
     };
     let (stop_direct, stop_signal) = tokio::sync::watch::channel(false);
-    let watcher = docker
-        .direct_proc
-        .clone()
-        .map(|root| tokio::spawn(docker.clone().watch_direct(root, stop_signal)));
+    let watcher = docker.direct_proc.clone().map(|root| {
+        tokio::spawn(docker.clone().watch_direct(
+            root,
+            app.access_log.clone().filter(|_| app.request_metrics),
+            stop_signal,
+        ))
+    });
     let tcp_listeners = tcp::bind(config.tcp_routes, &docker).await?;
     let result = tokio::try_join!(
         tcp::serve(tcp_listeners),
@@ -312,6 +361,12 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         },
         serve_unix(admin, control, Limits::default(), shutdown())
     );
+    if let Some(task) = savings {
+        task.abort();
+    }
+    if let Some(task) = observation_timer {
+        task.abort();
+    }
     if let Some(task) = traffic_reporter {
         task.abort();
     }

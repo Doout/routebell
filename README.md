@@ -76,6 +76,9 @@ The [Compose configuration generator](scripts/docker_candidate.py) reads these l
 | `idle-ms` / `wait-ms` | Time before sleep (default 10 minutes) and maximum request wait for wake (default 2 minutes). |
 | `port` | Internal port for a member without a routing label. |
 | `ready-path` / `resume-ready-path` | HTTP readiness path after start and an optional path after unpause. The default readiness check uses Docker health. |
+| `observe-only` | Set to `true` to count hypothetical sleeps and wakes while leaving the group running. |
 | `stop-timeout-secs` | Grace period for Docker to stop the container. |
 
 To wake a stopped service by container name, see the [managed network driver and its labels](experimental/network/README.md#compose-configuration).
+
+See [lifecycle reports](docs/reports.md) for savings, wake reasons and observe-only results.

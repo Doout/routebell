@@ -1,6 +1,7 @@
 //! Per-group admission, wake, idle stop and operator intent.
 mod idle;
 mod maintenance;
+pub(crate) mod observe;
 #[cfg(test)]
 mod tests;
 mod wake;
@@ -170,6 +171,7 @@ struct SleepRecord {
 }
 
 pub struct Group {
+    pub(crate) log: std::sync::OnceLock<Arc<crate::ingress::AccessLog>>,
     enrollment: BTreeMap<String, Vec<String>>,
     sleep_marker: PathBuf,
     name: String,
@@ -327,6 +329,7 @@ impl Group {
             }
         };
         let group = Arc::new(Self {
+            log: Default::default(),
             enrollment,
             sleep_marker,
             name,
@@ -453,7 +456,7 @@ impl Group {
 
     #[cfg(test)]
     async fn admit(self: &Arc<Self>, member: &str) -> Result<ActivityGuard, AdmissionError> {
-        self.admit_with(member, || ())
+        self.admit_with(member, "http", || ())
             .await
             .map(|(guard, ())| guard)
     }
@@ -476,20 +479,29 @@ impl Group {
     pub async fn admit_with<T>(
         self: &Arc<Self>,
         member: &str,
+        reason: &'static str,
         pin: impl FnOnce() -> T,
     ) -> Result<(ActivityGuard, T), AdmissionError> {
         let &i = self
             .index
             .get(member)
             .ok_or(AdmissionError::UnknownMember)?;
-        self.admit_target(Some(i), |_| pin()).await
+        self.admit_target(Some(i), reason, |_| pin()).await
     }
 
+    #[cfg(test)]
     pub async fn wake_all(self: &Arc<Self>) -> Result<Snapshot, AdmissionError> {
+        self.wake_for("api").await
+    }
+
+    pub async fn wake_for(
+        self: &Arc<Self>,
+        reason: &'static str,
+    ) -> Result<Snapshot, AdmissionError> {
         if self.enrollment.len() != 1 {
             return Err(AdmissionError::MultipleProjects);
         }
-        self.admit_target(None, |s| self.snapshot_locked(s))
+        self.admit_target(None, reason, |s| self.snapshot_locked(s))
             .await
             .map(|(_, snapshot)| snapshot)
     }
@@ -497,6 +509,7 @@ impl Group {
     async fn admit_target<T>(
         self: &Arc<Self>,
         member: Option<usize>,
+        reason: &'static str,
         pin: impl FnOnce(&State) -> T,
     ) -> Result<(ActivityGuard, T), AdmissionError> {
         let ready = |s: &State| match member {
@@ -509,6 +522,11 @@ impl Group {
                 return Err(AdmissionError::Maintenance);
             }
             if ready(&s) {
+                if member.is_none()
+                    && let Some(log) = self.log.get()
+                {
+                    log.lifecycle(&self.name, "kept_awake", reason, None);
+                }
                 s.active += 1;
                 return Ok((
                     ActivityGuard {
@@ -528,7 +546,8 @@ impl Group {
         let mut changed = self.changed.subscribe();
         let mut attempt: Option<Arc<Wake>> = None;
         let mut state_at_admission = "joined";
-        let deadline = Instant::now() + self.policy.wait;
+        let started = Instant::now();
+        let deadline = started + self.policy.wait;
         loop {
             {
                 let mut s = self.state.lock().unwrap();
@@ -542,6 +561,18 @@ impl Group {
                     return Err(AdmissionError::Backend(e));
                 }
                 if ready(&s) {
+                    if let Some(log) = self.log.get() {
+                        log.lifecycle(
+                            &self.name,
+                            if state_at_admission == "started" {
+                                "ready"
+                            } else {
+                                "joined_ready"
+                            },
+                            reason,
+                            Some(started.elapsed().as_micros() as u64),
+                        );
+                    }
                     s.active += 1;
                     return Ok((
                         ActivityGuard {
@@ -553,10 +584,18 @@ impl Group {
                 }
                 match s.phase {
                     Phase::Asleep | Phase::Awake => {
+                        if let Some(log) = self.log.get() {
+                            log.lifecycle(&self.name, "wake", reason, None);
+                        }
                         state_at_admission = "started";
                         attempt = Some(self.begin_wake(&mut s));
                     }
                     Phase::Starting => {
+                        if attempt.is_none()
+                            && let Some(log) = self.log.get()
+                        {
+                            log.lifecycle(&self.name, "joined_wake", reason, None);
+                        }
                         attempt.clone_from(&s.wake);
                         if let Some(e) = attempt.as_ref().and_then(|wake| wake.error(member)) {
                             return Err(AdmissionError::Backend(e));

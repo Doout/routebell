@@ -60,7 +60,11 @@ jobs:
           done
           exit 1
       - name: Test local metrics API
-        run: python3 -m unittest discover -s tests -p test_metrics_api.py
+        run: |
+          container=$(docker create "$IMAGE")
+          docker cp "$container:/usr/local/bin/routebell" "$RUNNER_TEMP/routebell"
+          docker rm "$container"
+          bash tests/metrics-api.sh "$RUNNER_TEMP/routebell"
       - name: Direct wake and metrics end-to-end test
         run: python3 fixture/direct_wake.py "$IMAGE"
       - name: Managed network end-to-end test

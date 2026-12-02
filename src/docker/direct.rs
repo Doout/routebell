@@ -27,6 +27,7 @@ pub(super) struct Policy {
 struct Target {
     policy: Policy,
     project: String,
+    group: String,
     pid: u32,
     paused: bool,
     quiet_since: Instant,
@@ -71,7 +72,9 @@ impl Docker {
                 .destinations
                 .values()
                 .filter_map(|d| d.discovery.as_ref())
-                .any(|d| d.tracked && d.project == *project && d.service == *service)
+                .any(|d| {
+                    (d.tracked || d.observe_only) && d.project == *project && d.service == *service
+                })
         {
             return None;
         }
@@ -135,10 +138,25 @@ impl Docker {
                     &row.id[..12],
                     policy.port
                 );
+                let project = &row.labels[PROJECT_LABEL];
+                let service = &row.labels[SERVICE_LABEL];
+                let group = self
+                    .destinations
+                    .values()
+                    .find(|d| {
+                        d.discovery.as_ref().is_some_and(|spec| {
+                            &spec.project == project && &spec.service == service
+                        })
+                    })
+                    .map_or_else(
+                        || format!("{project}.{service}"),
+                        |dest| dest.group_name.clone(),
+                    );
                 targets.insert(
                     row.id,
                     Target {
                         project: row.labels[PROJECT_LABEL].clone(),
+                        group,
                         policy,
                         pid: state.pid,
                         paused: state.paused,
@@ -152,7 +170,13 @@ impl Docker {
         Ok(())
     }
 
-    async fn tick_direct(&self, root: &Path, id: &str, target: &mut Target) -> Result<()> {
+    async fn tick_direct(
+        &self,
+        root: &Path,
+        id: &str,
+        target: &mut Target,
+        log: Option<&crate::ingress::AccessLog>,
+    ) -> Result<()> {
         let net = root.join(target.pid.to_string()).join("net");
         let paused = target.paused;
         let port = target.policy.port;
@@ -176,6 +200,9 @@ impl Docker {
                 if paused {
                     self.transition(id, "unpause", 2).await?;
                     target.paused = false;
+                    if let Some(log) = log {
+                        log.lifecycle(&target.group, "resumed", "activity_probe_failed", None);
+                    }
                 }
                 return Err(err.context("reading container network activity"));
             }
@@ -202,6 +229,21 @@ impl Docker {
         }
         let action = if paused { "unpause" } else { "pause" };
         self.transition(id, action, 2).await?;
+        if let Some(log) = log {
+            let (event, reason) = if paused {
+                (
+                    "resumed",
+                    if sockets.pending {
+                        "pending_tcp"
+                    } else {
+                        "listener_missing"
+                    },
+                )
+            } else {
+                ("slept", "idle_timeout")
+            };
+            log.lifecycle(&target.group, event, reason, None);
+        }
         target.paused = !paused;
         target.quiet_since = Instant::now();
         target.traffic = None;
@@ -217,6 +259,7 @@ impl Docker {
     pub(crate) async fn watch_direct(
         self: Arc<Self>,
         root: PathBuf,
+        log: Option<Arc<crate::ingress::AccessLog>>,
         mut stop: watch::Receiver<bool>,
     ) {
         let mut targets = HashMap::new();
@@ -238,7 +281,7 @@ impl Docker {
                 refresh = Instant::now() + DISCOVERY;
             }
             for (id, target) in &mut targets {
-                match self.tick_direct(&root, id, target).await {
+                match self.tick_direct(&root, id, target, log.as_deref()).await {
                     Err(e) if failures.insert(id.clone()) => {
                         eprintln!("direct wake {}: {e:#}", &id[..12])
                     }

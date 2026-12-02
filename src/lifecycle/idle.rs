@@ -25,6 +25,18 @@ impl Group {
                 if s.phase != Phase::Awake {
                     Action::Park
                 } else if s.active > 0 || s.waiters > 0 {
+                    if let Some(log) = strong.log.get() {
+                        log.lifecycle(
+                            &strong.name,
+                            "kept_awake",
+                            if s.active > 0 {
+                                "active_connections"
+                            } else {
+                                "waiting_requests"
+                            },
+                            None,
+                        );
+                    }
                     s.driver_waiting_for_drain = true;
                     Action::Park
                 } else {
@@ -101,6 +113,18 @@ impl Group {
             };
             s.last_stop_error = None;
             if let Some((when, result)) = record {
+                if let Some(log) = self.log.get() {
+                    log.lifecycle(
+                        &self.name,
+                        "slept",
+                        if s.maintenance {
+                            "maintenance"
+                        } else {
+                            "idle_timeout"
+                        },
+                        None,
+                    );
+                }
                 s.slept_at = Some(when);
                 match result {
                     Ok(()) => s.persistent_writes += 1,

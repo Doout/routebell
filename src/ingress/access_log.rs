@@ -23,6 +23,7 @@ fn service_name<S: Serializer>(name: &str, serializer: S) -> Result<S::Ok, S::Er
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Record {
+    Insight(serde_json::Value),
     Access {
         time_unix_ms: u128,
         #[serde(serialize_with = "method_name")]
@@ -103,6 +104,9 @@ impl AccessLog {
             status,
             time_to_headers_us: started.elapsed().as_micros(),
         });
+    }
+    pub fn lifecycle(&self, group: &str, action: &str, reason: &str, wait_us: Option<u64>) {
+        self.emit(Record::Insight(serde_json::json!({"event":"lifecycle","group":group,"action":action,"reason":reason,"wait_us":wait_us})));
     }
     pub fn emit(&self, record: Record) {
         if self
