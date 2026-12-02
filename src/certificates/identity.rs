@@ -15,10 +15,10 @@ pub(super) struct Identity {
     pub(super) key: String,
 }
 
-pub(super) struct CertificateNames {
+pub(crate) struct CertificateNames {
     pub(super) start: i64,
-    pub(super) end: i64,
-    pub(super) names: Vec<String>,
+    pub(crate) end: i64,
+    pub(crate) names: Vec<String>,
 }
 
 pub(super) fn now() -> i64 {
@@ -28,38 +28,41 @@ pub(super) fn now() -> i64 {
         .as_secs() as i64
 }
 
+pub(crate) fn inspect_chain(pem: &[u8]) -> Result<CertificateNames> {
+    let chain = rustls_pemfile::certs(&mut &pem[..]).collect::<std::io::Result<Vec<_>>>()?;
+    let der = chain.first().context("empty certificate chain")?;
+    let (_, leaf) =
+        parse_x509_certificate(der).map_err(|_| anyhow::anyhow!("invalid leaf certificate"))?;
+    for certificate in &chain[1..] {
+        parse_x509_certificate(certificate)
+            .map_err(|_| anyhow::anyhow!("invalid intermediate certificate"))?;
+    }
+    let sans = leaf.subject_alternative_name()?;
+    let names = sans
+        .into_iter()
+        .flat_map(|sans| &sans.value.general_names)
+        .filter_map(|san| match san {
+            GeneralName::DNSName(value)
+                if rustls::pki_types::DnsName::try_from(
+                    value.strip_prefix("*.").unwrap_or(value),
+                )
+                .is_ok() =>
+            {
+                Some(value.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect();
+    Ok(CertificateNames {
+        start: leaf.validity().not_before.timestamp(),
+        end: leaf.validity().not_after.timestamp(),
+        names,
+    })
+}
+
 impl Identity {
     pub(super) fn certificate(&self) -> Result<CertificateNames> {
-        let chain = rustls_pemfile::certs(&mut self.chain.as_bytes())
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let der = chain.first().context("empty certificate chain")?;
-        let (_, leaf) =
-            parse_x509_certificate(der).map_err(|_| anyhow::anyhow!("invalid leaf certificate"))?;
-        for certificate in &chain[1..] {
-            parse_x509_certificate(certificate)
-                .map_err(|_| anyhow::anyhow!("invalid intermediate certificate"))?;
-        }
-        let sans = leaf.subject_alternative_name()?;
-        let names = sans
-            .into_iter()
-            .flat_map(|sans| &sans.value.general_names)
-            .filter_map(|san| match san {
-                GeneralName::DNSName(value)
-                    if rustls::pki_types::DnsName::try_from(
-                        value.strip_prefix("*.").unwrap_or(value),
-                    )
-                    .is_ok() =>
-                {
-                    Some(value.to_ascii_lowercase())
-                }
-                _ => None,
-            })
-            .collect();
-        Ok(CertificateNames {
-            start: leaf.validity().not_before.timestamp(),
-            end: leaf.validity().not_after.timestamp(),
-            names,
-        })
+        inspect_chain(self.chain.as_bytes())
     }
 
     pub(super) fn prepare(

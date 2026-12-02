@@ -21,14 +21,16 @@ def main(image):
                               "idle_ms": 1000, "wait_ms": 5000, "max_waiters": 4, "members": [member]}],
                   "routes": [{"prefix": "/", "group": "test", "service": "catalog"}]}
         (root / "config.json").write_text(json.dumps(config))
-        backend = {"image": image, "entrypoint": ["python3", "-m", "http.server", "8081",
-                   "--directory", "/usr/share/doc/routebell"],
+        (root / "LICENSE").write_text("Routebell fixture\n")
+        fixture_image = "python:3.13-slim-bookworm"
+        backend = {"image": fixture_image, "volumes": ["./LICENSE:/www/LICENSE:ro"], "entrypoint": ["python3", "-m", "http.server", "8081",
+                   "--directory", "/www"],
                    "labels": {"io.routebell.direct.port": "8081", "io.routebell.direct.idle-ms": "1500"}}
         watcher = {"image": image, "environment": {"ROUTEBELL_HOST_PROC": "/host/proc", "ROUTEBELL_DIRECT_PROJECT": project},
                    "group_add": [str(os.stat("/var/run/docker.sock").st_gid)],
                    "volumes": ["/var/run/docker.sock:/var/run/docker.sock:ro", "/proc:/host/proc:ro",
                                "./config.json:/etc/routebell/config.json:ro"]}
-        client = {"image": image, "entrypoint": ["sleep", "120"]}
+        client = {"image": fixture_image, "entrypoint": ["sleep", "120"]}
         (root / "compose.json").write_text(json.dumps({"services": {"watcher": watcher, "catalog": backend, "client": client}}))
         cmd = ["docker", "compose", "-p", project, "-f", str(root / "compose.json")]
 

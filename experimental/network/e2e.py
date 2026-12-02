@@ -18,6 +18,7 @@ GATEWAY = NET + "1"
 NAMES = ("catalog", "search", "storage")
 port = 8081
 image = "routebell:managed-e2e"
+fixture_image = "python:3.13-slim-bookworm"
 driver = Path(__file__).with_name("driver.py").resolve()
 
 
@@ -112,7 +113,7 @@ def main():
     services = {}
     for name in NAMES:
         services[name] = {
-            "image": image,
+            "image": fixture_image,
             "entrypoint": [
                 "python3",
                 "-uc",
@@ -151,7 +152,7 @@ server.serve_forever()
     services["catalog"]["depends_on"] = {"storage": {"condition": "service_started"}}
     services["storage"]["labels"]["io.routebell.network.group"] = "catalog"
     services["client"] = {
-        "image": image,
+        "image": fixture_image,
         "entrypoint": ["sleep", "infinity"],
         "restart": "unless-stopped",
     }
@@ -341,7 +342,7 @@ server.serve_forever()
             "--rm",
             "--entrypoint",
             "python3",
-            image,
+            fixture_image,
             "-c",
             f"import socket; s=socket.socket(); s.settimeout(1); assert s.connect_ex(('{GATEWAY}',{mappings[0][2]})) != 0",
         )

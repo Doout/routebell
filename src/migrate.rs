@@ -1,4 +1,5 @@
 mod compose;
+mod docker;
 mod fields;
 mod file;
 mod merge;
@@ -31,8 +32,9 @@ fn read_input(filename: &str) -> Result<Vec<u8>> {
     }
 }
 
-pub fn run(args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     match args {
+        [operation, rest @ ..] if operation == "docker" => docker::run(rest).await,
         [operation, paths @ ..] if operation == "merge" => merge::run(paths),
         [operation, ..] if matches!(operation.as_str(), "file-check" | "file-export") => {
             file::run(args)
