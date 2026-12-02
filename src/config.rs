@@ -36,6 +36,15 @@ pub struct Config {
     pub tracking: bool,
     pub groups: Vec<GroupDef>,
     pub routes: Vec<RouteDef>,
+    #[serde(default)]
+    pub tcp_routes: Vec<TcpRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpRoute {
+    pub listen: SocketAddr,
+    pub service: String,
 }
 
 #[derive(Deserialize)]
@@ -424,7 +433,25 @@ impl Config {
                 r.prefix
             );
         }
-        ensure!(!self.routes.is_empty(), "at least one route is required");
+        let mut listeners = HashSet::from([self.listen]);
+        listeners.extend(self.http_listen);
+        for route in &self.tcp_routes {
+            ensure!(
+                route.listen.port() != 0 && listeners.insert(route.listen),
+                "duplicate or invalid TCP listener"
+            );
+            ensure!(
+                self.groups
+                    .iter()
+                    .flat_map(|g| &g.members)
+                    .any(|m| m.service == route.service && m.upstream.is_none()),
+                "TCP routes require a Docker destination"
+            );
+        }
+        ensure!(
+            !self.routes.is_empty() || !self.tcp_routes.is_empty(),
+            "at least one route is required"
+        );
         Ok(())
     }
 }

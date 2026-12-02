@@ -64,7 +64,7 @@ struct Network {
 
 pub struct Instance {
     docker_id: Option<String>,
-    address: Option<SocketAddr>,
+    pub(crate) address: Option<SocketAddr>,
     pub origin: Option<Origin>,
     running: bool,
     paused: bool,
@@ -99,6 +99,12 @@ pub struct Docker {
     pub destinations: BTreeMap<String, Arc<Destination>>,
     pub calls: AtomicU64,
     refresh_lock: Mutex<()>,
+}
+
+impl Destination {
+    pub(crate) fn network(&self) -> Option<&str> {
+        self.discovery.as_ref().map(|d| d.network.as_str())
+    }
 }
 
 impl Docker {

@@ -1,5 +1,6 @@
 mod admin;
 mod proxy;
+mod tcp;
 use crate::{
     certificates,
     config::{self, Config},
@@ -254,7 +255,9 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         .direct_proc
         .clone()
         .map(|root| tokio::spawn(docker.clone().watch_direct(root, stop_signal)));
+    let tcp_listeners = tcp::bind(config.tcp_routes, &docker).await?;
     let result = tokio::try_join!(
+        tcp::serve(tcp_listeners),
         serve_tcp(ingress, primary, limits.clone(), tls, shutdown()),
         async {
             if let Some(listener) = http {
