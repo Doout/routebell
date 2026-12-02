@@ -85,6 +85,26 @@ curl --unix-socket /run/routebell-workloads/workloads.sock -X POST http://localh
 
 The experimental Linux network driver can wake fully stopped Compose services by name or cached IPv4 address. See the [managed network pilot](experimental/network/README.md) for its scope and end-to-end test.
 
+## Request metrics
+
+Set `request_metrics` to `true` to write structured JSON to stderr. Each HTTP request records the destination service, method, a redacted endpoint, status, request and response body bytes, time to response headers and elapsed time until the proxy finishes or abandons the body. The endpoint keeps common API segments and replaces other segments with `*`. Query strings and headers are omitted.
+
+The state describes the destination at admission. `cold` means the destination had no available origin, `warm` means Docker reported it paused, and `hot` means the origin was available. `starting` means an available origin still had a readiness wait. The wake role distinguishes the caller that started the wake from callers that joined it. Admission and upstream-header times are recorded separately. A WebSocket record covers the HTTP handshake.
+
+The proxy also emits per-route body-byte totals for each 15-second interval with traffic. These include ongoing HTTP transfers. With the Docker journald driver and log tag `routebell`, run `scripts/request_stats.py summary`, `scripts/request_stats.py calls` or `scripts/request_stats.py traffic`. Use `--since "1 hour ago"` and `--service NAME` to narrow the report. The private status socket exposes the count of dropped log records.
+
+The read-only HTTP API reads the same system journal on the Docker host. Install it with:
+
+```sh
+sudo install -D -m 0644 scripts/metrics_api.py /usr/local/lib/routebell/metrics_api.py
+sudo install -m 0644 scripts/routebell-metrics.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now routebell-metrics.service
+curl 'http://127.0.0.1:9187/v1/metrics/summary?seconds=900'
+```
+
+The API binds to IPv4 loopback. `GET /v1/metrics/calls` returns recent redacted requests, `GET /v1/metrics/summary` groups latency and byte counts by service and wake state, and `GET /v1/metrics/traffic` returns bytes per second for each measurement interval. All three accept `seconds` (1–86400) and an optional `service`. Calls and traffic also accept `limit` (1–1000) and return newest first. A response with `truncated: true` reached the result limit or the 10,000-entry journal scan limit. Wire traffic appears when the host collector logs with the `routebell-wire` tag.
+
 ## License
 
 [Apache 2.0](LICENSE).

@@ -1,0 +1,16 @@
+[Unit]
+Description=Local Routebell metrics API
+After=systemd-journald.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/routebell/metrics_api.py
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

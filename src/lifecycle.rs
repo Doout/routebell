@@ -186,16 +186,19 @@ pub struct Group {
     driver: Arc<Notify>,
 }
 
-pub struct ActivityGuard(Arc<Group>);
+pub struct ActivityGuard {
+    group: Arc<Group>,
+    pub wake_role: &'static str,
+}
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.group.state.lock().unwrap();
         state.active -= 1;
         if state.active == 0 {
             state.idle_since = Instant::now();
             if state.driver_waiting_for_drain {
-                self.0.driver.notify_one();
+                self.group.driver.notify_one();
             }
         }
     }
@@ -463,7 +466,10 @@ impl Group {
             return Err(AdmissionError::Maintenance);
         }
         state.active += 1;
-        Ok(ActivityGuard(self.clone()))
+        Ok(ActivityGuard {
+            group: self.clone(),
+            wake_role: "ready",
+        })
     }
 
     /// Pin the discovered destination while its readiness and admission share the same lock.
@@ -504,7 +510,13 @@ impl Group {
             }
             if ready(&s) {
                 s.active += 1;
-                return Ok((ActivityGuard(self.clone()), pin(&s)));
+                return Ok((
+                    ActivityGuard {
+                        group: self.clone(),
+                        wake_role: "ready",
+                    },
+                    pin(&s),
+                ));
             }
             if s.waiters >= self.policy.max_waiters {
                 return Err(AdmissionError::Full);
@@ -515,6 +527,7 @@ impl Group {
         let _slot = QueueSlot(self.clone());
         let mut changed = self.changed.subscribe();
         let mut attempt: Option<Arc<Wake>> = None;
+        let mut state_at_admission = "joined";
         let deadline = Instant::now() + self.policy.wait;
         loop {
             {
@@ -530,10 +543,17 @@ impl Group {
                 }
                 if ready(&s) {
                     s.active += 1;
-                    return Ok((ActivityGuard(self.clone()), pin(&s)));
+                    return Ok((
+                        ActivityGuard {
+                            group: self.clone(),
+                            wake_role: state_at_admission,
+                        },
+                        pin(&s),
+                    ));
                 }
                 match s.phase {
                     Phase::Asleep | Phase::Awake => {
+                        state_at_admission = "started";
                         attempt = Some(self.begin_wake(&mut s));
                     }
                     Phase::Starting => {

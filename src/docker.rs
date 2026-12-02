@@ -67,7 +67,7 @@ pub struct Instance {
     pub(crate) address: Option<SocketAddr>,
     pub origin: Option<Origin>,
     running: bool,
-    paused: bool,
+    pub(crate) paused: bool,
     resumed: bool,
 }
 

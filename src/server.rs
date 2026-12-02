@@ -27,6 +27,7 @@ use wayframe_http::forward::{Forwarder, HeaderPolicy};
 use wayframe_listeners::{Limits, serve_tcp, serve_unix};
 
 struct Route {
+    traffic: Arc<ingress::Traffic>,
     prefix: String,
     hosts: Vec<String>,
     path_match: config::PathMatch,
@@ -53,7 +54,9 @@ struct App {
     normalize_paths: bool,
     http_redirect: Option<middleware::MiddlewareChain>,
     read_timeout: Option<Duration>,
-    access_log: Option<ingress::AccessLog>,
+    access_log: Option<Arc<ingress::AccessLog>>,
+    raw_access_log: bool,
+    request_metrics: bool,
     docker: Arc<Docker>,
     routes: Vec<Route>,
     groups: BTreeMap<String, Arc<Group>>,
@@ -182,6 +185,7 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
                 .find(|g| g.name == r.group)
                 .expect("validated group");
             Ok::<_, anyhow::Error>(Route {
+                traffic: Arc::new(ingress::Traffic::new(&r.service)),
                 priority: r.priority.unwrap_or(r.prefix.len() as i64),
                 hosts: r.hosts,
                 path_match: r.path_match,
@@ -204,10 +208,12 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
     let app = Arc::new(App {
         normalize_paths: config.normalize_paths,
         read_timeout: config.request_read_timeout_ms.map(Duration::from_millis),
-        access_log: config
-            .access_log
+        raw_access_log: config.access_log,
+        request_metrics: config.request_metrics,
+        access_log: (config.access_log || config.request_metrics)
             .then(ingress::AccessLog::new)
-            .transpose()?,
+            .transpose()?
+            .map(Arc::new),
         http_redirect: config
             .http_redirect
             .map(|r| {
@@ -227,6 +233,32 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         forwarded: 0.into(),
         management_rpcs: 0.into(),
         status_reads: 0.into(),
+    });
+    let traffic_reporter = app.request_metrics.then(|| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut last = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let now = tokio::time::Instant::now();
+                for route in &app.routes {
+                    let (input, output) = route.traffic.take();
+                    if input != 0 || output != 0 {
+                        app.access_log
+                            .as_ref()
+                            .unwrap()
+                            .emit(ingress::Record::Traffic {
+                                event: "http_traffic",
+                                service: route.traffic.service.clone(),
+                                interval_us: (now - last).as_micros(),
+                                input_bytes: input,
+                                output_bytes: output,
+                            });
+                    }
+                }
+                last = now;
+            }
+        })
     });
     for (project, stream) in events {
         tokio::spawn(docker.clone().watch(project, stream));
@@ -280,6 +312,9 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
         },
         serve_unix(admin, control, Limits::default(), shutdown())
     );
+    if let Some(task) = traffic_reporter {
+        task.abort();
+    }
     stop_direct.send_replace(true);
     if let Some(watcher) = watcher {
         watcher.await?;
